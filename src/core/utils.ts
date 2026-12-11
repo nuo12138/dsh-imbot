@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import QRCode from 'qrcode';
+import { createRequire } from 'node:module';
+import * as QRCodeNs from 'qrcode';
 
 /** Sleep with optional AbortSignal cancellation. */
 export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -57,9 +58,27 @@ export function splitMessageChunks(text: string, maxChars = 3500): string[] {
   return chunks;
 }
 
-/** Render a QR code string into a PNG Data URL (pure JS). */
+/** Render a QR code string into a PNG Data URL (pure JS, resilient across ESM/CJS loaders). */
 export async function generateQrDataUrl(text: string): Promise<string> {
-  return QRCode.toDataURL(text, {
+  const ns = QRCodeNs as unknown as {
+    toDataURL?: (t: string, opts?: Record<string, unknown>) => Promise<string>;
+    default?: {
+      toDataURL?: (t: string, opts?: Record<string, unknown>) => Promise<string>;
+      default?: {
+        toDataURL?: (t: string, opts?: Record<string, unknown>) => Promise<string>;
+      };
+    };
+  };
+  let toDataURL = ns?.toDataURL ?? ns?.default?.toDataURL ?? ns?.default?.default?.toDataURL;
+  if (typeof toDataURL !== 'function') {
+    const req = createRequire(import.meta.url);
+    const cjs = req('qrcode') as typeof ns;
+    toDataURL = cjs?.toDataURL ?? cjs?.default?.toDataURL;
+  }
+  if (typeof toDataURL !== 'function') {
+    throw new Error('qrcode.toDataURL is unavailable');
+  }
+  return toDataURL(text, {
     errorCorrectionLevel: 'M',
     margin: 2,
     width: 260,

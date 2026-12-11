@@ -4,7 +4,7 @@ export declare function sleep(ms: number, signal?: AbortSignal): Promise<void>;
 export declare function backoffMs(attempt: number, baseMs?: number, maxMs?: number): number;
 /** Split long text into chunks respecting paragraph/newline boundaries and code fences. */
 export declare function splitMessageChunks(text: string, maxChars?: number): string[];
-/** Render a QR code string into a PNG Data URL (pure JS). */
+/** Render a QR code string into a PNG Data URL (pure JS, resilient across ESM/CJS loaders). */
 export declare function generateQrDataUrl(text: string): Promise<string>;
 /** Read full HTTP request body up to maxBytes. */
 export declare function readHttpBody(req: import('node:http').IncomingMessage, maxBytes?: number): Promise<Buffer>;

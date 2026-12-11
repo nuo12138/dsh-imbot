@@ -191,10 +191,36 @@ test('DshImBridge: slash commands, streaming delivery, access policy, and remote
     assert.equal(sentPrompts.length, 1);
     const sessionId = sentPrompts[0].sessionId;
 
-    emitSessionEvent(sessionId, { type: 'assistant/chunk', chunk: { type: 'text-delta', text: '好的，' } });
-    emitSessionEvent(sessionId, { type: 'tool/call', name: 'bash', arguments: '{"cmd":"ls"}' });
-    emitSessionEvent(sessionId, { type: 'assistant/chunk', chunk: { type: 'text-delta', text: '已经完成。' } });
-    emitSessionEvent(sessionId, { type: 'turn/end', reason: { kind: 'completed' } });
+    emitSessionEvent(sessionId, {
+      type: 'step/start',
+      seq: 1,
+      time: Date.now(),
+      data: { turn: 1, step: 1 },
+    });
+    emitSessionEvent(sessionId, {
+      type: 'assistant/chunk',
+      seq: 2,
+      time: Date.now(),
+      data: { turn: 1, step: 1, chunk: { type: 'text-delta', text: '好的，' } },
+    });
+    emitSessionEvent(sessionId, {
+      type: 'tool/call',
+      seq: 3,
+      time: Date.now(),
+      data: { turn: 1, step: 1, name: 'bash', arguments: '{"cmd":"ls"}' },
+    });
+    emitSessionEvent(sessionId, {
+      type: 'assistant/chunk',
+      seq: 4,
+      time: Date.now(),
+      data: { turn: 1, step: 1, chunk: { type: 'text-delta', text: '已经完成。' } },
+    });
+    emitSessionEvent(sessionId, {
+      type: 'turn/end',
+      seq: 5,
+      time: Date.now(),
+      data: { turn: 1, reason: { kind: 'completed' } },
+    });
 
     // Wait briefly for flushChain promise to settle
     await new Promise((r) => setTimeout(r, 80));

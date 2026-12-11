@@ -84,6 +84,8 @@ export class TelegramAdapter extends BaseChannelAdapter<TelegramChannelConfig> {
       return;
     }
 
+    // Clear any stale webhook before starting long polling to avoid 409 conflicts
+    await this.callApi(config, 'deleteWebhook', { drop_pending_updates: false }, signal).catch(() => {});
     this.setState('connected');
     void this.runPollingLoop(config, signal);
   }
@@ -121,7 +123,10 @@ export class TelegramAdapter extends BaseChannelAdapter<TelegramChannelConfig> {
       } catch (err) {
         if (signal.aborted) return;
         attempt += 1;
-        const msg = err instanceof Error ? err.message : String(err);
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const msg = rawMsg.includes('(409)')
+          ? '409 冲突：该 Bot Token 正被其他程序/设备（如 OpenClaw 或旧进程）同时轮询，请停掉另一处或用 @BotFather 新建专用 Bot。'
+          : rawMsg;
         this.logger.warn(`[dsh-imbot:telegram] Polling retry #${attempt}: ${msg}`);
         this.setState('error', msg);
         await sleep(backoffMs(attempt, 1500, 30_000), signal);

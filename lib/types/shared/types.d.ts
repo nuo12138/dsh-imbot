@@ -313,10 +313,7 @@ export interface DshUserMessage {
         [key: string]: unknown;
     };
 }
-export interface DshSessionEvent {
-    type: string;
-    seq?: number;
-    time?: number;
+export interface DshSessionEventPayload {
     turn?: number;
     step?: number;
     chunk?: {
@@ -342,6 +339,7 @@ export interface DshSessionEvent {
         kind: string;
         error?: {
             message: string;
+            code?: string;
         };
     };
     error?: {
@@ -349,6 +347,13 @@ export interface DshSessionEvent {
         code: string;
     };
     [key: string]: unknown;
+}
+export interface DshSessionEvent extends DshSessionEventPayload {
+    type: string;
+    seq?: number;
+    time?: number;
+    /** Canonical `@deepseek-ai/dsh-session` payload envelope. */
+    data?: DshSessionEventPayload;
 }
 export interface DshSession {
     readonly id: string;

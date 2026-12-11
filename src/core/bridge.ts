@@ -44,6 +44,7 @@ interface ActiveTurnDelivery {
   showReasoning: boolean;
   showToolCalls: boolean;
   textBuffer: string;
+  stepReceivedDelta: boolean;
   reasoningBuffer: string;
   toolNotes: string[];
   handle?: SentMessageHandle;
@@ -233,6 +234,7 @@ export class DshImBridge implements CommandHost {
       showReasoning: cfg.showReasoning,
       showToolCalls: cfg.showToolCalls,
       textBuffer: '',
+      stepReceivedDelta: false,
       reasoningBuffer: '',
       toolNotes: [],
       lastFlushAt: 0,
@@ -245,11 +247,23 @@ export class DshImBridge implements CommandHost {
     const delivery = this.activeDeliveries.get(session.id);
     if (!delivery || delivery.finished) return;
 
+    // `@deepseek-ai/dsh-session` stores event payloads inside `event.data`; fall back to `event` for flat test fixtures.
+    const data = event.data ?? event;
+
     switch (event.type) {
+      case 'step/start': {
+        delivery.stepReceivedDelta = false;
+        if (delivery.textBuffer.length > 0 && !delivery.textBuffer.endsWith('\n\n')) {
+          delivery.textBuffer += '\n\n';
+        }
+        break;
+      }
+
       case 'assistant/chunk': {
-        const chunk = event.chunk;
+        const chunk = data.chunk;
         if (!chunk) return;
         if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
+          delivery.stepReceivedDelta = true;
           delivery.textBuffer += chunk.text;
           this.scheduleStreamFlush(delivery);
         } else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
@@ -262,8 +276,8 @@ export class DshImBridge implements CommandHost {
       }
 
       case 'tool/call': {
-        if (delivery.showToolCalls && event.name) {
-          delivery.toolNotes.push(`🔧 调用工具 \`${event.name}\``);
+        if (delivery.showToolCalls && data.name) {
+          delivery.toolNotes.push(`🔧 调用工具 \`${data.name}\``);
           this.scheduleStreamFlush(delivery);
         }
         break;
@@ -271,12 +285,16 @@ export class DshImBridge implements CommandHost {
 
       case 'assistant/message': {
         // Fallback when adapter emits assembled assistant/message without text-delta chunks
-        if (!delivery.textBuffer && event.message?.content) {
-          const texts = event.message.content
+        if (!delivery.stepReceivedDelta && data.message?.content) {
+          const texts = data.message.content
             .filter((b) => b.type === 'text' && typeof b.text === 'string')
-            .map((b) => b.text as string);
+            .map((b) => b.text as string)
+            .filter(Boolean);
           if (texts.length > 0) {
-            delivery.textBuffer = texts.join('\n');
+            if (delivery.textBuffer.length > 0 && !delivery.textBuffer.endsWith('\n\n')) {
+              delivery.textBuffer += '\n\n';
+            }
+            delivery.textBuffer += texts.join('\n');
           }
         }
         break;
@@ -290,14 +308,17 @@ export class DshImBridge implements CommandHost {
         }
         this.activeDeliveries.delete(session.id);
 
-        const reason = event.reason;
+        const reason = data.reason;
         let suffix = '';
         if (reason?.kind === 'error') {
-          suffix = `\n\n⚠️ 模型调用失败：${reason.error?.message || '未知错误'}`;
+          const code = reason.error?.code ? ` [${reason.error.code}]` : '';
+          suffix = `\n\n⚠️ 模型调用失败${code}：${reason.error?.message || '未知错误'}`;
         } else if (reason?.kind === 'aborted') {
           suffix = '\n\n⏹️ 任务已中止。';
         } else if (reason?.kind === 'max-tokens') {
           suffix = '\n\n⚠️ 已达到最大输出长度限制。';
+        } else if (reason?.kind === 'blocked') {
+          suffix = '\n\n⚠️ 请求被拦截或拒绝。';
         }
 
         const finalText = this.renderDeliveryContent(delivery, true) + suffix;

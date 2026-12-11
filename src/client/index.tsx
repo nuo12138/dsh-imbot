@@ -225,20 +225,78 @@ function injectStyles(): void {
   document.head.appendChild(tag);
 }
 
-async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...init,
-    headers: {
-      'content-type': 'application/json',
-      ...(init?.headers ?? {}),
-    },
+interface ClientConnectionLike {
+  rpc?: {
+    call(
+      channel: string,
+      endpoint: string,
+      payload: unknown,
+    ): Promise<{ ok: true; value: unknown } | { ok: false; error: { message?: string } }>;
+  };
+}
+
+/**
+ * Cross-surface host caller:
+ * 1) Official DSH Connection RPC (`connection.rpc.call('/imbot', endpoint, payload)`) -> works on Web & Desktop Electron
+ * 2) DSH 0.2.2+ Connection Fetch (`POST /api/imbot.rpc`)
+ * 3) Direct `httpServer` REST fallback (`/api/imbot/...`)
+ */
+async function callHost<T>(
+  connection: ClientConnectionLike | undefined,
+  endpoint: string,
+  payload: Record<string, unknown>,
+  restFallback: { path: string; method?: string; body?: unknown },
+): Promise<T> {
+  const errors: string[] = [];
+
+  // 1. Official DSH Connection RPC
+  if (connection?.rpc?.call) {
+    try {
+      const res = await connection.rpc.call('/imbot', endpoint, payload);
+      if (res && res.ok) return res.value as T;
+      const errMsg = res && !res.ok ? res.error?.message || 'RPC error' : 'Invalid RPC response';
+      throw new Error(errMsg);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      // If the host returned a business error (not 404/transport), propagate immediately
+      if (!msg.includes('HTTP 404') && !msg.includes('transport failure')) {
+        throw err;
+      }
+      errors.push(`rpc(/imbot/${endpoint}): ${msg}`);
+    }
+  }
+
+  // 2. DSH Connection Fetch route (/api/imbot.rpc)
+  try {
+    const res = await fetch('/api/imbot.rpc', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ endpoint, payload }),
+    });
+    if (res.status !== 404) {
+      const json = (await res.json()) as { ok?: boolean; value?: T; error?: { message?: string } };
+      if (!res.ok || !json.ok) throw new Error(json.error?.message || `HTTP ${res.status}`);
+      return json.value as T;
+    }
+    errors.push('fetch(/api/imbot.rpc): HTTP 404');
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!msg.includes('HTTP 404')) errors.push(`fetch(/api/imbot.rpc): ${msg}`);
+  }
+
+  // 3. Direct httpServer REST fallback (/api/imbot/*)
+  const res = await fetch(`${API_BASE}${restFallback.path}`, {
+    method: restFallback.method ?? 'GET',
+    headers: { 'content-type': 'application/json' },
+    ...(restFallback.body !== undefined ? { body: JSON.stringify(restFallback.body) } : {}),
   });
   const text = await res.text();
   let json: { ok?: boolean; data?: T; error?: string; message?: string };
   try {
     json = JSON.parse(text) as { ok?: boolean; data?: T; error?: string; message?: string };
   } catch {
-    throw new Error(`HTTP ${res.status}: ${text.slice(0, 160) || res.statusText}`);
+    const detail = errors.length > 0 ? ` (${errors.join(' | ')})` : '';
+    throw new Error(`HTTP ${res.status}: ${text.slice(0, 120) || res.statusText}${detail}`);
   }
   if (!res.ok || !json.ok) {
     throw new Error(json.error || json.message || `HTTP ${res.status}`);
@@ -255,7 +313,8 @@ const STATE_LABELS: Record<string, string> = {
   disabled: '未启用',
 };
 
-function ImBotSettingsSection() {
+function ImBotSettingsSection(props: { connection?: ClientConnectionLike }) {
+  const connection = props.connection;
   const [tab, setTab] = useState<'channels' | 'global' | 'sessions'>('channels');
   const [selectedPlatform, setSelectedPlatform] = useState<PlatformId>('wechat');
   const [state, setState] = useState<ApiStatePayload | null>(null);
@@ -276,7 +335,7 @@ function ImBotSettingsSection() {
 
   const refresh = useCallback(async (syncDrafts = false) => {
     try {
-      const data = await apiFetch<ApiStatePayload>('/state');
+      const data = await callHost<ApiStatePayload>(connection, 'state', {}, { path: '/state', method: 'GET' });
       setState(data);
       if (syncDrafts) {
         setDraftGlobal({ ...data.config.global });
@@ -288,7 +347,7 @@ function ImBotSettingsSection() {
     } finally {
       setLoading(false);
     }
-  }, [selectedPlatform]);
+  }, [connection, selectedPlatform]);
 
   useEffect(() => {
     void refresh(true);
@@ -330,10 +389,12 @@ function ImBotSettingsSection() {
     setError(null);
     setNotice(null);
     try {
-      await apiFetch(`/channels/${selectedPlatform}`, {
-        method: 'PUT',
-        body: JSON.stringify(draftChannel),
-      });
+      await callHost(
+        connection,
+        'channel.update',
+        { platform: selectedPlatform, patch: draftChannel },
+        { path: `/channels/${selectedPlatform}`, method: 'PUT', body: draftChannel },
+      );
       setNotice(`已保存 ${descriptor?.nameZh ?? selectedPlatform} 配置并同步运行状态。`);
       await refresh(true);
     } catch (err) {
@@ -347,7 +408,12 @@ function ImBotSettingsSection() {
     setSaving(true);
     setError(null);
     try {
-      await apiFetch(`/channels/${selectedPlatform}/${start ? 'start' : 'stop'}`, { method: 'POST' });
+      await callHost(
+        connection,
+        start ? 'channel.start' : 'channel.stop',
+        { platform: selectedPlatform },
+        { path: `/channels/${selectedPlatform}/${start ? 'start' : 'stop'}`, method: 'POST' },
+      );
       await refresh(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -361,7 +427,12 @@ function ImBotSettingsSection() {
     setError(null);
     setNotice(null);
     try {
-      const qr = await apiFetch<QrLoginState>(`/channels/${selectedPlatform}/qr`, { method: 'POST' });
+      const qr = await callHost<QrLoginState>(
+        connection,
+        'channel.qr',
+        { platform: selectedPlatform },
+        { path: `/channels/${selectedPlatform}/qr`, method: 'POST' },
+      );
       setNotice(qr.message || '二维码已生成，请使用手机扫码确认。');
       await refresh(false);
     } catch (err) {
@@ -379,10 +450,13 @@ function ImBotSettingsSection() {
     setSaving(true);
     setError(null);
     try {
-      await apiFetch(`/channels/${selectedPlatform}/test`, {
-        method: 'POST',
-        body: JSON.stringify({ chatId: testChatId.trim(), text: testText }),
-      });
+      const payload = { chatId: testChatId.trim(), text: testText };
+      await callHost(
+        connection,
+        'channel.test',
+        { platform: selectedPlatform, ...payload },
+        { path: `/channels/${selectedPlatform}/test`, method: 'POST', body: payload },
+      );
       setNotice('测试消息已发送。');
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -401,15 +475,18 @@ function ImBotSettingsSection() {
     try {
       const target = testMediaTarget.trim();
       const isUrl = /^https?:\/\//i.test(target);
-      await apiFetch(`/channels/${selectedPlatform}/media`, {
-        method: 'POST',
-        body: JSON.stringify({
-          chatId: testChatId.trim(),
-          kind: testMediaKind,
-          ...(isUrl ? { url: target } : { localPath: target }),
-          caption: testText.trim() || undefined,
-        }),
-      });
+      const body = {
+        chatId: testChatId.trim(),
+        kind: testMediaKind,
+        ...(isUrl ? { url: target } : { localPath: target }),
+        caption: testText.trim() || undefined,
+      };
+      await callHost(
+        connection,
+        'channel.media',
+        { platform: selectedPlatform, ...body },
+        { path: `/channels/${selectedPlatform}/media`, method: 'POST', body },
+      );
       setNotice(`已发送 ${testMediaKind} 多媒体测试附件。`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -423,10 +500,12 @@ function ImBotSettingsSection() {
     setSaving(true);
     setError(null);
     try {
-      await apiFetch('/config/global', {
-        method: 'PUT',
-        body: JSON.stringify(draftGlobal),
-      });
+      await callHost(
+        connection,
+        'config.global.update',
+        draftGlobal as unknown as Record<string, unknown>,
+        { path: '/config/global', method: 'PUT', body: draftGlobal },
+      );
       setNotice('全局设置已保存。');
       await refresh(true);
     } catch (err) {
@@ -438,10 +517,12 @@ function ImBotSettingsSection() {
 
   const decideApproval = async (id: string, decision: 'approved' | 'rejected') => {
     try {
-      await apiFetch(`/approvals/${id}/decide`, {
-        method: 'POST',
-        body: JSON.stringify({ decision }),
-      });
+      await callHost(
+        connection,
+        'approval.decide',
+        { id, decision },
+        { path: `/approvals/${id}/decide`, method: 'POST', body: { decision } },
+      );
       await refresh(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -450,7 +531,12 @@ function ImBotSettingsSection() {
 
   const deleteBinding = async (platform: PlatformId, chatId: string) => {
     try {
-      await apiFetch(`/bindings/${platform}/${encodeURIComponent(chatId)}`, { method: 'DELETE' });
+      await callHost(
+        connection,
+        'binding.delete',
+        { platform, chatId },
+        { path: `/bindings/${platform}/${encodeURIComponent(chatId)}`, method: 'DELETE' },
+      );
       await refresh(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -1102,11 +1188,12 @@ function ImBotSettingsSection() {
   );
 }
 
-export const inject = ['slots', 'locale'];
+export const inject = ['slots', 'locale', 'connection'];
 
 export function apply(ctx: any): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-imbot: dictionaries');
   const t = ctx.locale.bind(NS);
+  const connection = ctx.get?.('connection') ?? ctx.connection;
 
   ctx.slots.inject('settings.section', () =>
     ctx.slots.register(
@@ -1116,6 +1203,7 @@ export function apply(ctx: any): void {
         order: 60,
         label: () => t('nav'),
         locale: NS,
+        inject: () => ({ connection }),
       },
       ImBotSettingsSection,
     ),

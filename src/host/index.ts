@@ -1,6 +1,7 @@
 import type { DshContext } from '../shared/types.js';
 import { registerImBotHttpRoutes } from '../core/api.js';
 import { DshImBridge } from '../core/bridge.js';
+import { dispatchImBotRpc, type ImBotRpcResult } from '../core/rpc.js';
 import { ImBotStore } from '../core/store.js';
 import { ChannelRegistry } from '../adapters/registry.js';
 
@@ -16,6 +17,24 @@ export interface PluginConfig {
 }
 
 export const inject: string[] = [];
+
+interface DshHostConnection {
+  rpc?: {
+    handle?(
+      channel: string,
+      handler: (endpoint: string, payload: unknown, signal: AbortSignal) => Promise<ImBotRpcResult>,
+      options: { authority: 'trusted-host' | 'loopback' },
+    ): (() => Promise<void> | void) | void;
+  };
+  fetch?: {
+    register?(route: {
+      path: string;
+      methods?: string[];
+      requestBody?: 'buffered' | 'stream';
+      fetch: (request: Request) => Promise<Response>;
+    }): (() => void) | void;
+  };
+}
 
 /**
  * Runtime controller exposed on ctx for programmatic inspection and testing.
@@ -66,6 +85,82 @@ export class ImBotRuntime {
     );
   }
 
+  handleRpc(endpoint: string, payload: unknown): Promise<ImBotRpcResult> {
+    return dispatchImBotRpc({
+      ctx: this.ctx,
+      store: this.store,
+      approvals: this.bridge.approvals,
+      controller: this.registry,
+      ensureReady: () => this.ensureLoaded(),
+      endpoint,
+      payload,
+    });
+  }
+
+  mountConnectionRpc(connCtx: DshContext): () => void {
+    const conn = (connCtx.get?.<DshHostConnection>('connection') ??
+      (connCtx as unknown as { connection?: DshHostConnection }).connection);
+    if (!conn) return () => {};
+
+    const disposers: Array<() => void> = [];
+
+    // 1. Official DSH Connection RPC channel `/imbot` (works on BOTH Web & Electron Desktop)
+    if (typeof conn.rpc?.handle === 'function') {
+      try {
+        const dispose = conn.rpc.handle(
+          '/imbot',
+          async (endpoint, payload) => this.handleRpc(endpoint, payload),
+          { authority: 'trusted-host' },
+        );
+        if (typeof dispose === 'function') {
+          disposers.push(() => {
+            void Promise.resolve(dispose()).catch(() => {});
+          });
+        }
+        this.ctx.logger.info('[dsh-imbot] Mounted Connection RPC channel /imbot');
+      } catch (err) {
+        this.ctx.logger.warn('[dsh-imbot] Failed to mount Connection RPC /imbot:', err);
+      }
+    }
+
+    // 2. DSH 0.2.2+ Connection Fetch route `/api/imbot.rpc` (works on Desktop & Web)
+    if (typeof conn.fetch?.register === 'function') {
+      try {
+        const dispose = conn.fetch.register({
+          path: '/api/imbot.rpc',
+          methods: ['POST'],
+          requestBody: 'buffered',
+          fetch: async (request: Request) => {
+            try {
+              const body = (await request.json()) as { endpoint?: string; payload?: unknown };
+              const res = await this.handleRpc(String(body.endpoint || ''), body.payload);
+              return Response.json(res);
+            } catch (err) {
+              return Response.json(
+                { ok: false, error: { code: 'bad-request', message: String(err), details: {} } },
+                { status: 400 },
+              );
+            }
+          },
+        });
+        if (typeof dispose === 'function') disposers.push(dispose);
+        this.ctx.logger.info('[dsh-imbot] Mounted Connection Fetch route /api/imbot.rpc');
+      } catch (err) {
+        this.ctx.logger.warn('[dsh-imbot] Failed to mount Connection Fetch /api/imbot.rpc:', err);
+      }
+    }
+
+    return () => {
+      for (const d of disposers) {
+        try {
+          d();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }
+
   mountHttpRoutes(httpCtx: DshContext): () => void {
     return registerImBotHttpRoutes({
       ctx: httpCtx,
@@ -91,6 +186,7 @@ export class ImBotRuntime {
  */
 export function apply(ctx: DshContext, config: PluginConfig = {}): void {
   const runtime = new ImBotRuntime(ctx, config);
+  let connectionMounted = false;
 
   ctx.effect(() => {
     void runtime.ensureLoaded().catch((err) => {
@@ -101,8 +197,36 @@ export function apply(ctx: DshContext, config: PluginConfig = {}): void {
     };
   }, 'dsh-imbot: runtime');
 
-  // Reactively mount HTTP/Webhook/OneBot routes as soon as `httpServer` becomes available
   if (typeof ctx.inject === 'function') {
+    // Web mode: `HostConnectionService.rpc.handle` accesses `owner.httpServer`,
+    // so inject both `connection` and `httpServer` together when running on Web.
+    ctx.inject(['connection', 'httpServer'], (webConnCtx) => {
+      if (connectionMounted) return;
+      connectionMounted = true;
+      webConnCtx.effect(() => {
+        const dispose = runtime.mountConnectionRpc(webConnCtx);
+        return () => {
+          connectionMounted = false;
+          dispose();
+        };
+      }, 'dsh-imbot: connection rpc (web)');
+    });
+
+    // Desktop / non-webserver mode: mount on `connection` directly when `httpServer` is absent
+    ctx.inject(['connection'], (connCtx) => {
+      if (connectionMounted) return;
+      if (connCtx.get?.('httpServer') !== undefined) return;
+      connectionMounted = true;
+      connCtx.effect(() => {
+        const dispose = runtime.mountConnectionRpc(connCtx);
+        return () => {
+          connectionMounted = false;
+          dispose();
+        };
+      }, 'dsh-imbot: connection rpc (desktop)');
+    });
+
+    // Direct `httpServer` routes for external IM Webhooks (`/api/imbot/webhook/*`), OneBot Reverse WS, and REST fallback
     ctx.inject(['httpServer'], (httpCtx) => {
       httpCtx.effect(() => runtime.mountHttpRoutes(httpCtx), 'dsh-imbot: http routes');
     });

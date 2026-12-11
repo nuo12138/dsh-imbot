@@ -1,5 +1,6 @@
 import type { DshContext } from '../shared/types.js';
 import { DshImBridge } from '../core/bridge.js';
+import { type ImBotRpcResult } from '../core/rpc.js';
 import { ImBotStore } from '../core/store.js';
 import { ChannelRegistry } from '../adapters/registry.js';
 export declare const name = "dsh-imbot";
@@ -26,6 +27,8 @@ export declare class ImBotRuntime {
     constructor(ctx: DshContext, config?: PluginConfig);
     ensureLoaded(): Promise<void>;
     start(): Promise<void>;
+    handleRpc(endpoint: string, payload: unknown): Promise<ImBotRpcResult>;
+    mountConnectionRpc(connCtx: DshContext): () => void;
     mountHttpRoutes(httpCtx: DshContext): () => void;
     dispose(): Promise<void>;
 }

@@ -1,0 +1,8 @@
+# dsh-imbot Cordis profile bundle patch.
+# Mounted automatically when installed via `dsh plugin --profile web add dsh-imbot`.
+- insert:
+    - id: dsh-imbot
+      name: dsh-imbot
+      config:
+        apiPrefix: /api/imbot
+        autoStart: true

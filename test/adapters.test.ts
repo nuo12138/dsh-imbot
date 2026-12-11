@@ -1,0 +1,370 @@
+import assert from 'node:assert/strict';
+import { createHmac, randomBytes } from 'node:crypto';
+import { createServer } from 'node:http';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { WebSocketServer } from 'ws';
+import { ChannelRegistry } from '../src/adapters/registry.js';
+import { ImBotStore } from '../src/core/store.js';
+import { wxAesEncrypt, wxSignature } from '../src/core/utils.js';
+import { PLATFORMS, type InboundMessage } from '../src/shared/types.js';
+
+const silentLogger = { info() {}, warn() {}, error() {}, debug() {} };
+
+test('ChannelRegistry initializes all 10 requested IM platforms', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-imbot-reg-'));
+  try {
+    const store = new ImBotStore(dir);
+    await store.load();
+    const registry = new ChannelRegistry({
+      logger: silentLogger,
+      store,
+      callbacks: {
+        onMessage: async () => {},
+        onApprovalCallback: async () => 'ok',
+      },
+    });
+    const statuses = registry.getStatuses();
+    assert.deepEqual(Object.keys(statuses).sort(), [...PLATFORMS].sort());
+    for (const p of PLATFORMS) {
+      assert.equal(statuses[p].state, 'disabled');
+    }
+    await registry.stopAll();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('WeChat iLink adapter: QR generation, getupdates long-polling, and context_token reply', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-imbot-wx-'));
+  const receivedOutbound: any[] = [];
+  let pollCount = 0;
+
+  const mockServer = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.from(c));
+    const bodyStr = Buffer.concat(chunks).toString('utf8');
+
+    if (req.url?.startsWith('/ilink/bot/get_bot_qrcode')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ qrcode: 'qrc_123', qrcode_img_content: 'https://weixin.qq.com/x/test' }));
+      return;
+    }
+    if (req.url?.startsWith('/ilink/bot/get_qrcode_status')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ status: 'wait' }));
+      return;
+    }
+    if (req.url === '/ilink/bot/getupdates') {
+      assert.equal(req.headers.authorizationtype, 'ilink_bot_token');
+      assert.equal(req.headers.authorization, 'Bearer test_ilink_token');
+      assert.ok(req.headers['x-wechat-uin']);
+      pollCount += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (pollCount === 1) {
+        res.end(
+          JSON.stringify({
+            errcode: 0,
+            get_updates_buf: 'cursor_2',
+            msgs: [
+              {
+                message_id: 'wx_m1',
+                from_user_id: 'o9cq_user@im.wechat',
+                context_token: 'CTX_TOKEN_XYZ',
+                item_list: [{ type: 1, text_item: { text: '你好微信' } }],
+              },
+            ],
+          }),
+        );
+      } else {
+        setTimeout(() => {
+          if (!res.writableEnded) {
+            res.end(JSON.stringify({ errcode: 0, get_updates_buf: 'cursor_2', msgs: [] }));
+          }
+        }, 250);
+      }
+      return;
+    }
+    if (req.url === '/ilink/bot/sendmessage') {
+      receivedOutbound.push(JSON.parse(bodyStr));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ errcode: 0 }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((r) => mockServer.listen(0, '127.0.0.1', r));
+  const port = (mockServer.address() as any).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const store = new ImBotStore(dir);
+    await store.load();
+    await store.updateChannelConfig('wechat', {
+      enabled: true,
+      mode: 'ilink',
+      ilinkBaseUrl: baseUrl,
+      botToken: 'test_ilink_token',
+    });
+
+    const inbound: InboundMessage[] = [];
+    const registry = new ChannelRegistry({
+      logger: silentLogger,
+      store,
+      callbacks: {
+        onMessage: async (m) => {
+          inbound.push(m);
+        },
+        onApprovalCallback: async () => 'ok',
+      },
+    });
+
+    const qr = await registry.startQrLogin('wechat');
+    assert.equal(qr.status, 'waiting');
+    assert.ok(qr.qrDataUrl?.startsWith('data:image/png;base64,'));
+
+    await registry.startChannel('wechat');
+    await new Promise((r) => setTimeout(r, 120));
+
+    assert.equal(inbound.length, 1);
+    assert.equal(inbound[0].text, '你好微信');
+    assert.equal(inbound[0].meta?.contextToken, 'CTX_TOKEN_XYZ');
+
+    await registry.sendMessage('wechat', {
+      chatId: 'o9cq_user@im.wechat',
+      text: '收到！',
+      meta: inbound[0].meta,
+    });
+    assert.equal(receivedOutbound.length, 1);
+    assert.equal(receivedOutbound[0].msg.context_token, 'CTX_TOKEN_XYZ');
+    assert.equal(receivedOutbound[0].msg.item_list[0].text_item.text, '收到！');
+
+    await registry.stopAll();
+  } finally {
+    mockServer.closeAllConnections?.();
+    mockServer.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('WeCom Smart Bot WS adapter: subscribe, inbound callback, and native streaming reply', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-imbot-wecom-'));
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => wss.once('listening', r));
+  const wsPort = (wss.address() as any).port;
+  const framesReceivedByServer: any[] = [];
+
+  wss.on('connection', (ws) => {
+    ws.on('message', (raw) => {
+      const f = JSON.parse(raw.toString());
+      framesReceivedByServer.push(f);
+      if (f.cmd === 'aibot_subscribe') {
+        ws.send(JSON.stringify({ cmd: 'aibot_subscribe', errcode: 0, errmsg: 'ok' }));
+        ws.send(
+          JSON.stringify({
+            cmd: 'aibot_msg_callback',
+            headers: { req_id: 'req_001' },
+            body: {
+              msgid: 'm_wecom_1',
+              chattype: 'single',
+              from: { userid: 'zhangsan' },
+              text: { content: '企微测试' },
+            },
+          }),
+        );
+      }
+    });
+  });
+
+  try {
+    const store = new ImBotStore(dir);
+    await store.load();
+    await store.updateChannelConfig('wecom', {
+      enabled: true,
+      mode: 'aibot_ws',
+      wsUrl: `ws://127.0.0.1:${wsPort}`,
+      botId: 'bot_1',
+      botSecret: 'sec_1',
+    });
+
+    const inbound: InboundMessage[] = [];
+    const registry = new ChannelRegistry({
+      logger: silentLogger,
+      store,
+      callbacks: {
+        onMessage: async (m) => {
+          inbound.push(m);
+        },
+        onApprovalCallback: async () => 'ok',
+      },
+    });
+
+    await registry.startChannel('wecom');
+    await new Promise((r) => setTimeout(r, 150));
+
+    assert.equal(inbound.length, 1);
+    assert.equal(inbound[0].text, '企微测试');
+
+    const handle = await registry.sendMessage('wecom', {
+      chatId: 'zhangsan',
+      text: '正在思考…',
+      meta: { reqId: 'req_001', streaming: true, streamFinish: false },
+    });
+    await registry.editMessage('wecom', handle, {
+      chatId: 'zhangsan',
+      text: '最终回答',
+      meta: { reqId: 'req_001', streaming: false, streamFinish: true },
+    });
+
+    await new Promise((r) => setTimeout(r, 60));
+    const responds = framesReceivedByServer.filter((f) => f.cmd === 'aibot_respond_msg');
+    assert.equal(responds.length, 2);
+    assert.equal(responds[0].body.stream.finish, false);
+    assert.equal(responds[1].body.stream.finish, true);
+    assert.equal(responds[1].body.stream.content, '最终回答');
+
+    await registry.stopAll();
+  } finally {
+    wss.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('QQ OneBot v11 Forward WS + WhatsApp Cloud API Webhook + WeCom AES Webhook', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-imbot-multi-'));
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => wss.once('listening', r));
+  const wsPort = (wss.address() as any).port;
+  const onebotSent: any[] = [];
+
+  wss.on('connection', (ws) => {
+    ws.send(
+      JSON.stringify({
+        post_type: 'message',
+        message_type: 'group',
+        self_id: 10001,
+        group_id: 88888,
+        user_id: 20002,
+        message_id: 99,
+        raw_message: '[CQ:at,qq=10001] 查下服务器状态',
+      }),
+    );
+    ws.on('message', (raw) => onebotSent.push(JSON.parse(raw.toString())));
+  });
+
+  try {
+    const store = new ImBotStore(dir);
+    await store.load();
+    await store.updateChannelConfig('qq', {
+      enabled: true,
+      mode: 'onebot11',
+      onebotMode: 'forward',
+      onebotWsUrl: `ws://127.0.0.1:${wsPort}`,
+    });
+
+    const aesKey = randomBytes(32).toString('base64').replace(/=+$/, '');
+    await store.updateChannelConfig('wecom', {
+      enabled: true,
+      mode: 'app_webhook',
+      callbackToken: 'cb_tok',
+      encodingAesKey: aesKey,
+    });
+
+    await store.updateChannelConfig('whatsapp', {
+      enabled: true,
+      mode: 'cloud_api',
+      verifyToken: 'wa_verify_123',
+      appSecret: 'wa_secret',
+      accessToken: 'dummy',
+      phoneNumberId: '12345',
+    });
+
+    const inbound: InboundMessage[] = [];
+    const registry = new ChannelRegistry({
+      logger: silentLogger,
+      store,
+      callbacks: {
+        onMessage: async (m) => {
+          inbound.push(m);
+        },
+        onApprovalCallback: async () => 'ok',
+      },
+    });
+
+    // 1. QQ OneBot v11
+    await registry.startChannel('qq');
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(inbound.length, 1);
+    assert.equal(inbound[0].platform, 'qq');
+    assert.equal(inbound[0].text, '查下服务器状态');
+    assert.equal(inbound[0].mentionedBot, true);
+
+    await registry.sendMessage('qq', { chatId: 'ob-group:88888', text: 'CPU 正常' });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(onebotSent[0].action, 'send_group_msg');
+    assert.equal(onebotSent[0].params.group_id, 88888);
+
+    // 2. WhatsApp Cloud API Webhook verification + signed inbound message
+    const webhookServer = createServer(async (req, res) => {
+      if (req.url?.startsWith('/wa')) {
+        await registry.handleWebhook('whatsapp', req, res);
+      } else if (req.url?.startsWith('/wecom')) {
+        await registry.handleWebhook('wecom', req, res);
+      }
+    });
+    await new Promise<void>((r) => webhookServer.listen(0, '127.0.0.1', r));
+    const whPort = (webhookServer.address() as any).port;
+
+    const challengeRes = await fetch(
+      `http://127.0.0.1:${whPort}/wa?hub.mode=subscribe&hub.verify_token=wa_verify_123&hub.challenge=CHALLENGE_OK`,
+    );
+    assert.equal(challengeRes.status, 200);
+    assert.equal(await challengeRes.text(), 'CHALLENGE_OK');
+
+    const waPayload = Buffer.from(
+      JSON.stringify({
+        entry: [
+          {
+            changes: [
+              {
+                value: {
+                  messages: [{ id: 'wamid.1', from: '8613800138000', type: 'text', text: { body: 'Hi WhatsApp' } }],
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    const waSig = 'sha256=' + createHmac('sha256', 'wa_secret').update(waPayload).digest('hex');
+    const postWa = await fetch(`http://127.0.0.1:${whPort}/wa`, {
+      method: 'POST',
+      headers: { 'x-hub-signature-256': waSig },
+      body: waPayload,
+    });
+    assert.equal(postWa.status, 200);
+
+    // 3. WeCom AES Webhook GET challenge
+    const echostr = wxAesEncrypt('ECHO_WECOM_OK', 'corp_1', aesKey);
+    const sig = wxSignature(['cb_tok', '1700000001', 'n1', echostr]);
+    const wecomGet = await fetch(
+      `http://127.0.0.1:${whPort}/wecom?msg_signature=${sig}&timestamp=1700000001&nonce=n1&echostr=${encodeURIComponent(echostr)}`,
+    );
+    assert.equal(wecomGet.status, 200);
+    assert.equal(await wecomGet.text(), 'ECHO_WECOM_OK');
+
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(inbound.some((m) => m.platform === 'whatsapp' && m.text === 'Hi WhatsApp'));
+
+    webhookServer.closeAllConnections?.();
+    webhookServer.close();
+    await registry.stopAll();
+  } finally {
+    wss.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

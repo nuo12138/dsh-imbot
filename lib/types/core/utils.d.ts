@@ -72,3 +72,12 @@ export declare function stripMentions(text: string): string;
 export declare function getOptionalService<T>(ctx: {
     get?: <U = unknown>(name: string) => U | undefined;
 }, name: string): T | undefined;
+/**
+ * Convert standard LLM / GitHub-Flavored Markdown into Telegram Bot API `parse_mode: "HTML"`.
+ *
+ * Why HTML instead of Telegram MarkdownV2:
+ * - Only `&`, `<`, `>` need escaping outside tags (punctuation like `.`, `-`, `(`, `)` never breaks).
+ * - Inline formatting runs per line after protecting fenced code blocks, inline code, and URLs,
+ *   preventing invalid cross-block HTML nesting even on partial streaming chunks.
+ */
+export declare function markdownToTelegramHtml(markdown: string): string;

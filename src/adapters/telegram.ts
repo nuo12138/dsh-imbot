@@ -7,7 +7,7 @@ import type {
   TelegramChannelConfig,
 } from '../shared/types.js';
 import { downloadMediaToFile, resolveOutboundMedia } from '../core/media.js';
-import { backoffMs, readHttpBody, safeStringEqual, sleep } from '../core/utils.js';
+import { backoffMs, markdownToTelegramHtml, readHttpBody, safeStringEqual, sleep } from '../core/utils.js';
 import { BaseChannelAdapter } from './base.js';
 
 class TelegramApiError extends Error {
@@ -45,6 +45,17 @@ function formatNetworkError(err: unknown): string {
     }
   }
   return parts.join(' ');
+}
+
+function isTelegramParseError(err: unknown): boolean {
+  if (!(err instanceof TelegramApiError) || err.errorCode !== 400) return false;
+  const msg = err.message.toLowerCase();
+  return (
+    msg.includes("can't parse entities") ||
+    msg.includes('parse entities') ||
+    msg.includes('unsupported start tag') ||
+    msg.includes('unexpected end tag')
+  );
 }
 
 function isTransientTelegramError(err: unknown): boolean {
@@ -528,7 +539,12 @@ export class TelegramAdapter extends BaseChannelAdapter<TelegramChannelConfig> {
     cfg: TelegramChannelConfig,
     chatId: string,
     attachment: MediaAttachment,
-    options: { caption?: string; replyToMessageId?: string; replyMarkup?: Record<string, unknown> },
+    options: {
+      caption?: string;
+      format?: OutboundMessage['format'];
+      replyToMessageId?: string;
+      replyMarkup?: Record<string, unknown>;
+    },
   ): Promise<string | undefined> {
     const resolved = await resolveOutboundMedia(attachment);
     const methodAndField: Record<MediaKind, { method: string; field: string }> = {
@@ -540,15 +556,37 @@ export class TelegramAdapter extends BaseChannelAdapter<TelegramChannelConfig> {
     };
     const { method, field } = methodAndField[resolved.kind] ?? methodAndField.file;
 
-    const form = new FormData();
-    form.append('chat_id', chatId);
-    form.append(field, new Blob([Buffer.from(resolved.bytes)], { type: resolved.mimeType }), resolved.filename);
-    const caption = options.caption || attachment.caption;
-    if (caption) form.append('caption', caption.slice(0, 1024));
-    if (options.replyToMessageId) form.append('reply_to_message_id', options.replyToMessageId);
-    if (options.replyMarkup) form.append('reply_markup', JSON.stringify(options.replyMarkup));
+    const rawCaption = options.caption || attachment.caption;
+    const useHtml = Boolean(rawCaption) && options.format !== 'plain';
 
-    const sent = await this.callMultipartApi<{ message_id: number }>(cfg, method, form);
+    const buildForm = (asHtml: boolean): FormData => {
+      const form = new FormData();
+      form.append('chat_id', chatId);
+      form.append(field, new Blob([Buffer.from(resolved.bytes)], { type: resolved.mimeType }), resolved.filename);
+      if (rawCaption) {
+        const clipped = rawCaption.slice(0, 1024);
+        if (asHtml) {
+          form.append('caption', markdownToTelegramHtml(clipped));
+          form.append('parse_mode', 'HTML');
+        } else {
+          form.append('caption', clipped);
+        }
+      }
+      if (options.replyToMessageId) form.append('reply_to_message_id', options.replyToMessageId);
+      if (options.replyMarkup) form.append('reply_markup', JSON.stringify(options.replyMarkup));
+      return form;
+    };
+
+    let sent: { message_id: number };
+    try {
+      sent = await this.callMultipartApi<{ message_id: number }>(cfg, method, buildForm(useHtml));
+    } catch (err) {
+      if (useHtml && isTelegramParseError(err)) {
+        sent = await this.callMultipartApi<{ message_id: number }>(cfg, method, buildForm(false));
+      } else {
+        throw err;
+      }
+    }
     return sent?.message_id ? String(sent.message_id) : undefined;
   }
 
@@ -556,12 +594,14 @@ export class TelegramAdapter extends BaseChannelAdapter<TelegramChannelConfig> {
     const cfg = this.getConfig();
     const attachments = message.attachments ?? [];
     const markup = this.buildReplyMarkup(message.buttons);
+    const useHtml = message.format !== 'plain';
     let lastMsgId: string | undefined;
 
     // Single attachment + short caption -> send together cleanly in one message
     if (attachments.length === 1 && message.text.trim().length <= 1000) {
       lastMsgId = await this.sendSingleMedia(cfg, message.chatId, attachments[0], {
         caption: message.text.trim() || undefined,
+        format: message.format,
         replyToMessageId: message.replyToMessageId,
         replyMarkup: markup,
       });
@@ -572,7 +612,8 @@ export class TelegramAdapter extends BaseChannelAdapter<TelegramChannelConfig> {
     if (message.text.trim()) {
       const payload: Record<string, unknown> = {
         chat_id: message.chatId,
-        text: message.text,
+        text: useHtml ? markdownToTelegramHtml(message.text) : message.text,
+        ...(useHtml ? { parse_mode: 'HTML' } : {}),
         ...(message.replyToMessageId ? { reply_to_message_id: Number(message.replyToMessageId) } : {}),
         ...(markup ? { reply_markup: markup } : {}),
       };
@@ -580,10 +621,34 @@ export class TelegramAdapter extends BaseChannelAdapter<TelegramChannelConfig> {
       try {
         sent = await this.callApi<{ message_id: number }>(cfg, 'sendMessage', payload);
       } catch (err) {
-        // Retry without reply_to_message_id if original message was deleted/unreplyable
-        if (payload.reply_to_message_id) {
+        if (payload.parse_mode && isTelegramParseError(err)) {
+          // Graceful fallback to plain text if Telegram rejects any HTML entity
+          delete payload.parse_mode;
+          payload.text = message.text;
+          try {
+            sent = await this.callApi<{ message_id: number }>(cfg, 'sendMessage', payload);
+          } catch (plainErr) {
+            if (payload.reply_to_message_id) {
+              delete payload.reply_to_message_id;
+              sent = await this.callApi<{ message_id: number }>(cfg, 'sendMessage', payload);
+            } else {
+              throw plainErr;
+            }
+          }
+        } else if (payload.reply_to_message_id) {
+          // Retry without reply_to_message_id if original message was deleted/unreplyable
           delete payload.reply_to_message_id;
-          sent = await this.callApi<{ message_id: number }>(cfg, 'sendMessage', payload);
+          try {
+            sent = await this.callApi<{ message_id: number }>(cfg, 'sendMessage', payload);
+          } catch (retryErr) {
+            if (payload.parse_mode && isTelegramParseError(retryErr)) {
+              delete payload.parse_mode;
+              payload.text = message.text;
+              sent = await this.callApi<{ message_id: number }>(cfg, 'sendMessage', payload);
+            } else {
+              throw retryErr;
+            }
+          }
         } else {
           throw err;
         }
@@ -593,6 +658,7 @@ export class TelegramAdapter extends BaseChannelAdapter<TelegramChannelConfig> {
 
     for (let i = 0; i < attachments.length; i++) {
       lastMsgId = await this.sendSingleMedia(cfg, message.chatId, attachments[i], {
+        format: message.format,
         replyToMessageId: i === 0 && !message.text.trim() ? message.replyToMessageId : undefined,
       });
     }
@@ -604,14 +670,28 @@ export class TelegramAdapter extends BaseChannelAdapter<TelegramChannelConfig> {
   async editMessage(handle: SentMessageHandle, message: OutboundMessage): Promise<void> {
     if (!handle.messageId) return;
     const cfg = this.getConfig();
+    const useHtml = message.format !== 'plain';
+    const payload: Record<string, unknown> = {
+      chat_id: message.chatId,
+      message_id: Number(handle.messageId),
+      text: useHtml ? markdownToTelegramHtml(message.text) : message.text,
+      ...(useHtml ? { parse_mode: 'HTML' } : {}),
+    };
     try {
-      await this.callApi(cfg, 'editMessageText', {
-        chat_id: message.chatId,
-        message_id: Number(handle.messageId),
-        text: message.text,
-      });
+      await this.callApi(cfg, 'editMessageText', payload);
     } catch (err) {
       if (String(err).includes('message is not modified')) return;
+      if (payload.parse_mode && isTelegramParseError(err)) {
+        delete payload.parse_mode;
+        payload.text = message.text;
+        try {
+          await this.callApi(cfg, 'editMessageText', payload);
+          return;
+        } catch (plainErr) {
+          if (String(plainErr).includes('message is not modified')) return;
+          throw plainErr;
+        }
+      }
       throw err;
     }
   }

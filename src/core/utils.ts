@@ -409,3 +409,168 @@ export function getOptionalService<T>(ctx: { get?: <U = unknown>(name: string) =
     return undefined;
   }
 }
+
+function escapeTgHtml(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+/**
+ * Convert standard LLM / GitHub-Flavored Markdown into Telegram Bot API `parse_mode: "HTML"`.
+ *
+ * Why HTML instead of Telegram MarkdownV2:
+ * - Only `&`, `<`, `>` need escaping outside tags (punctuation like `.`, `-`, `(`, `)` never breaks).
+ * - Inline formatting runs per line after protecting fenced code blocks, inline code, and URLs,
+ *   preventing invalid cross-block HTML nesting even on partial streaming chunks.
+ */
+export function markdownToTelegramHtml(markdown: string): string {
+  if (!markdown) return '';
+  const normalized = markdown.replace(/\r\n?/g, '\n');
+
+  const codeBlocks: string[] = [];
+  const inlineCodes: string[] = [];
+  const links: string[] = [];
+
+  const putCodeBlock = (html: string): string => {
+    const idx = codeBlocks.length;
+    codeBlocks.push(html);
+    return `\u0000CB${idx}\u0000`;
+  };
+  const putInlineCode = (html: string): string => {
+    const idx = inlineCodes.length;
+    inlineCodes.push(html);
+    return `\u0000IC${idx}\u0000`;
+  };
+  const putLink = (html: string): string => {
+    const idx = links.length;
+    links.push(html);
+    return `\u0000LK${idx}\u0000`;
+  };
+
+  // 1. Protect fenced code blocks (closed or unclosed trailing fence during streaming)
+  let work = normalized.replace(/```([^\n`]*)\n([\s\S]*?)(?:\n```[ \t]*(?=\n|$)|$)/g, (_m, rawLang: string, code: string) => {
+    const lang = rawLang.trim();
+    const body = code.replace(/\n$/, '');
+    if (lang && /^[a-zA-Z0-9_+#.-]+$/.test(lang)) {
+      return putCodeBlock(`<pre><code class="language-${escapeHtml(lang)}">${escapeTgHtml(body)}</code></pre>`);
+    }
+    return putCodeBlock(`<pre>${escapeTgHtml(body)}</pre>`);
+  });
+
+  const formatInlineText = (rawLine: string): string => {
+    // Protect inline code spans first (double backticks, then single backticks)
+    let line = rawLine.replace(/``([^`\n]+?)``/g, (_m, code: string) => putInlineCode(`<code>${escapeTgHtml(code)}</code>`));
+    line = line.replace(/`([^`\n]+?)`/g, (_m, code: string) => putInlineCode(`<code>${escapeTgHtml(code)}</code>`));
+
+    // Protect Markdown links [label](url) so URLs with underscores/asterisks aren't mangled
+    line = line.replace(/\[([^\]\n]+)\]\(((?:https?:\/\/|tg:\/\/|mailto:)[^\s)\n]+)\)/g, (_m, label: string, url: string) => {
+      const formattedLabel = applyInlineStyles(escapeTgHtml(label));
+      return putLink(`<a href="${escapeHtml(url)}">${formattedLabel}</a>`);
+    });
+
+    return applyInlineStyles(escapeTgHtml(line));
+  };
+
+  const applyInlineStyles = (escaped: string): string => {
+    let out = escaped;
+    // Bold + Italic ***text***
+    out = out.replace(/\*\*\*(?!\s)([^*\n]+?)(?<!\s)\*\*\*/g, '<b><i>$1</i></b>');
+    // Bold **text**
+    out = out.replace(/\*\*(?!\s)((?:(?!\*\*).)+?)(?<!\s)\*\*/g, '<b>$1</b>');
+    // Bold __text__ (word-boundary safe)
+    out = out.replace(/(?<![\p{L}\p{N}_])__(?!\s)([^_\n]+?)(?<!\s)__(?![\p{L}\p{N}_])/gu, '<b>$1</b>');
+    // Strikethrough ~~text~~
+    out = out.replace(/~~(?!\s)([^~\n]+?)(?<!\s)~~/g, '<s>$1</s>');
+    // Italic *text* (non-space edges so `2 * 3 * 4` stays intact)
+    out = out.replace(/(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)/g, '<i>$1</i>');
+    // Italic _text_ (word-boundary safe so `web_fetch_tool` stays intact)
+    out = out.replace(/(?<![\p{L}\p{N}_])_(?!\s)([^_\n]+?)(?<!\s)_(?![\p{L}\p{N}_])/gu, '<i>$1</i>');
+    return out;
+  };
+
+  // 2. Process lines for block constructs (tables, blockquotes, headings, hr, lists)
+  const lines = work.split('\n');
+  const outLines: string[] = [];
+
+  const isTableSeparator = (line: string): boolean => /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/.test(line);
+  const isTableRow = (line: string): boolean => line.includes('|') && !/^\s*\u0000CB\d+\u0000\s*$/.test(line);
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // Standalone code-block placeholder line
+    if (/^\s*\u0000CB\d+\u0000\s*$/.test(line)) {
+      outLines.push(line.trim());
+      i += 1;
+      continue;
+    }
+
+    // GFM Table block (header + separator + body rows) -> clean monospace <pre>
+    if (i + 1 < lines.length && isTableRow(line) && isTableSeparator(lines[i + 1])) {
+      const tableRows: string[] = [line, lines[i + 1]];
+      i += 2;
+      while (i < lines.length && lines[i].trim() !== '' && isTableRow(lines[i])) {
+        tableRows.push(lines[i]);
+        i += 1;
+      }
+      const cleaned = tableRows
+        .map((row) =>
+          row
+            .trim()
+            .replace(/^\||\|$/g, '')
+            .replace(/\*\*([^*]+)\*\*/g, '$1')
+            .replace(/`([^`]+)`/g, '$1'),
+        )
+        .join('\n');
+      outLines.push(putCodeBlock(`<pre>${escapeTgHtml(cleaned)}</pre>`));
+      continue;
+    }
+
+    // Blockquote block (consecutive lines starting with >)
+    if (/^\s*>\s?/.test(line)) {
+      const quoteLines: string[] = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        quoteLines.push(formatInlineText(lines[i].replace(/^\s*>\s?/, '')));
+        i += 1;
+      }
+      outLines.push(`<blockquote>${quoteLines.join('\n')}</blockquote>`);
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) {
+      outLines.push('──────────');
+      i += 1;
+      continue;
+    }
+
+    // ATX Headings (# ~ ######) -> bold line
+    const headingMatch = line.match(/^\s*#{1,6}\s+(.+?)\s*#*$/);
+    if (headingMatch) {
+      const inner = formatInlineText(headingMatch[1]).replace(/<\/?b>/g, '');
+      outLines.push(`<b>${inner}</b>`);
+      i += 1;
+      continue;
+    }
+
+    // Unordered list items (-, *, +) -> native bullet •
+    const listMatch = line.match(/^(\s*)[-*+]\s+(.+)$/);
+    if (listMatch) {
+      outLines.push(`${listMatch[1]}• ${formatInlineText(listMatch[2])}`);
+      i += 1;
+      continue;
+    }
+
+    outLines.push(formatInlineText(line));
+    i += 1;
+  }
+
+  let html = outLines.join('\n');
+
+  // 3. Restore placeholders (links first, then inline code, then fenced code blocks)
+  html = html.replace(/\u0000LK(\d+)\u0000/g, (_m, idx: string) => links[Number(idx)] ?? '');
+  html = html.replace(/\u0000IC(\d+)\u0000/g, (_m, idx: string) => inlineCodes[Number(idx)] ?? '');
+  html = html.replace(/\u0000CB(\d+)\u0000/g, (_m, idx: string) => codeBlocks[Number(idx)] ?? '');
+
+  return html;
+}

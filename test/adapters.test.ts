@@ -496,3 +496,96 @@ test('Telegram adapter: uses Connection: close + 15s poll, absorbs transient soc
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('Telegram adapter: renders Markdown as HTML parse_mode and falls back to plain text on 400 parse error', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-imbot-tg-md-'));
+  const sentPayloads: any[] = [];
+  const editedPayloads: any[] = [];
+  let rejectNextHtml = false;
+
+  const mockServer = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.from(c));
+    const body = chunks.length > 0 ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+
+    if (req.url === '/botMD_TOKEN/sendMessage') {
+      sentPayloads.push(body);
+      if (rejectNextHtml && body.parse_mode === 'HTML') {
+        rejectNextHtml = false;
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: can't parse entities" }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, result: { message_id: 200 + sentPayloads.length } }));
+      return;
+    }
+    if (req.url === '/botMD_TOKEN/editMessageText') {
+      editedPayloads.push(body);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, result: { message_id: body.message_id } }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((r) => mockServer.listen(0, '127.0.0.1', r));
+  const port = (mockServer.address() as any).port;
+
+  try {
+    const store = new ImBotStore(dir);
+    await store.load();
+    await store.updateChannelConfig('telegram', {
+      enabled: true,
+      mode: 'webhook',
+      botToken: 'MD_TOKEN',
+      apiBaseUrl: `http://127.0.0.1:${port}`,
+    });
+
+    const registry = new ChannelRegistry({
+      logger: silentLogger,
+      store,
+      callbacks: {
+        onMessage: async () => {},
+        onApprovalCallback: async () => 'ok',
+      },
+    });
+
+    // 1. Markdown -> Telegram HTML
+    const handle = await registry.sendMessage('telegram', {
+      chatId: '777',
+      text: '**广州天气**：`14°C`',
+      format: 'markdown',
+    });
+    assert.equal(sentPayloads[0].parse_mode, 'HTML');
+    assert.equal(sentPayloads[0].text, '<b>广州天气</b>：<code>14°C</code>');
+
+    // 2. editMessage also uses HTML parse_mode
+    await registry.editMessage('telegram', handle, {
+      chatId: '777',
+      text: '**更新**：*小雨*',
+      format: 'markdown',
+    });
+    assert.equal(editedPayloads[0].parse_mode, 'HTML');
+    assert.equal(editedPayloads[0].text, '<b>更新</b>：<i>小雨</i>');
+
+    // 3. Automatic plain-text fallback if Telegram returns 400 entity parse error
+    rejectNextHtml = true;
+    await registry.sendMessage('telegram', {
+      chatId: '777',
+      text: '**回退测试**',
+      format: 'markdown',
+    });
+    assert.equal(sentPayloads.length, 3);
+    assert.equal(sentPayloads[1].parse_mode, 'HTML');
+    assert.equal(sentPayloads[2].parse_mode, undefined);
+    assert.equal(sentPayloads[2].text, '**回退测试**');
+
+    await registry.stopAll();
+  } finally {
+    mockServer.closeAllConnections?.();
+    mockServer.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

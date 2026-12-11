@@ -14,6 +14,8 @@ export declare class TelegramAdapter extends BaseChannelAdapter<TelegramChannelC
     get webhookPath(): string;
     private apiBase;
     private apiUrl;
+    private createRequestSignal;
+    private parseTelegramResponse;
     private callApi;
     private callMultipartApi;
     protected onStart(config: TelegramChannelConfig, signal: AbortSignal): Promise<void>;

@@ -372,3 +372,127 @@ test('QQ OneBot v11 Forward WS + WhatsApp Cloud API Webhook + WeCom AES Webhook'
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('Telegram adapter: uses Connection: close + 15s poll, absorbs transient socket resets, and retries sendMessage', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-imbot-tg-resilience-'));
+  let getUpdatesCalls = 0;
+  let sendMessageCalls = 0;
+  let lastPollConnectionHeader: string | undefined;
+  let lastPollTimeout: number | undefined;
+
+  const mockServer = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.from(c));
+    const body = chunks.length > 0 ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+
+    if (req.url === '/botTEST_TOKEN/getMe') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, result: { id: 9001, username: 'dsh_test_bot' } }));
+      return;
+    }
+    if (req.url === '/botTEST_TOKEN/deleteWebhook') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, result: true }));
+      return;
+    }
+    if (req.url === '/botTEST_TOKEN/getUpdates') {
+      getUpdatesCalls += 1;
+      lastPollConnectionHeader = String(req.headers.connection || '');
+      lastPollTimeout = body.timeout;
+      // Simulate proxy/NAT dropping the socket mid-poll on first attempt -> triggers Node undici `fetch failed`
+      if (getUpdatesCalls === 1) {
+        req.socket.destroy();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (getUpdatesCalls === 2) {
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: [
+              {
+                update_id: 101,
+                message: {
+                  message_id: 7,
+                  date: Math.floor(Date.now() / 1000),
+                  chat: { id: 555, type: 'private' },
+                  from: { id: 555, first_name: 'Alice' },
+                  text: 'ping after drop',
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      setTimeout(() => {
+        if (!res.writableEnded) {
+          res.end(JSON.stringify({ ok: true, result: [] }));
+        }
+      }, 200);
+      return;
+    }
+    if (req.url === '/botTEST_TOKEN/sendMessage') {
+      sendMessageCalls += 1;
+      // Simulate stale socket reset on first sendMessage attempt
+      if (sendMessageCalls === 1) {
+        req.socket.destroy();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, result: { message_id: 88 } }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((r) => mockServer.listen(0, '127.0.0.1', r));
+  const port = (mockServer.address() as any).port;
+
+  try {
+    const store = new ImBotStore(dir);
+    await store.load();
+    await store.updateChannelConfig('telegram', {
+      enabled: true,
+      mode: 'polling',
+      botToken: 'TEST_TOKEN',
+      apiBaseUrl: `http://127.0.0.1:${port}`,
+    });
+
+    const inbound: InboundMessage[] = [];
+    const registry = new ChannelRegistry({
+      logger: silentLogger,
+      store,
+      callbacks: {
+        onMessage: async (m) => {
+          inbound.push(m);
+        },
+        onApprovalCallback: async () => 'ok',
+      },
+    });
+
+    await registry.startChannel('telegram');
+    // Wait past the first socket drop (400ms quick retry) + second poll delivery
+    await new Promise((r) => setTimeout(r, 700));
+
+    const status = registry.getStatuses().telegram;
+    assert.equal(status.state, 'connected');
+    assert.equal(status.lastError, undefined);
+    assert.equal(lastPollConnectionHeader?.toLowerCase(), 'close');
+    assert.equal(lastPollTimeout, 15);
+    assert.equal(inbound.length, 1);
+    assert.equal(inbound[0].text, 'ping after drop');
+
+    // Outbound sendMessage should automatically recover from a single socket drop
+    const sent = await registry.sendMessage('telegram', { chatId: '555', text: 'pong' });
+    assert.equal(sent.messageId, '88');
+    assert.equal(sendMessageCalls, 2);
+
+    await registry.stopAll();
+  } finally {
+    mockServer.closeAllConnections?.();
+    mockServer.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

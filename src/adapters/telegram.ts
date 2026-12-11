@@ -10,6 +10,69 @@ import { downloadMediaToFile, resolveOutboundMedia } from '../core/media.js';
 import { backoffMs, readHttpBody, safeStringEqual, sleep } from '../core/utils.js';
 import { BaseChannelAdapter } from './base.js';
 
+class TelegramApiError extends Error {
+  constructor(
+    message: string,
+    readonly errorCode?: number,
+    readonly retryAfterSec?: number,
+  ) {
+    super(message);
+    this.name = 'TelegramApiError';
+  }
+}
+
+function formatNetworkError(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  const parts: string[] = [err.message || err.name || 'Error'];
+  const cause = (err as Error & { cause?: unknown }).cause;
+  if (cause && typeof cause === 'object') {
+    const c = cause as { code?: string; message?: string; errors?: unknown[] };
+    if (Array.isArray(c.errors) && c.errors.length > 0) {
+      const sub = c.errors
+        .map((e) => {
+          const item = e as { code?: string; message?: string };
+          return item.code || item.message || String(e);
+        })
+        .filter(Boolean)
+        .slice(0, 2)
+        .join(', ');
+      if (sub) parts.push(`(${sub})`);
+    } else {
+      const detail = [c.code, c.message].filter(Boolean).join(': ');
+      if (detail && !err.message.includes(detail)) {
+        parts.push(`(${detail})`);
+      }
+    }
+  }
+  return parts.join(' ');
+}
+
+function isTransientTelegramError(err: unknown): boolean {
+  if (err instanceof TelegramApiError) {
+    const code = err.errorCode ?? 0;
+    if (code === 429 || code >= 500) return true;
+    return false;
+  }
+  const text = formatNetworkError(err).toLowerCase();
+  return (
+    text.includes('fetch failed') ||
+    text.includes('timeout') ||
+    text.includes('timed out') ||
+    text.includes('econnreset') ||
+    text.includes('econnrefused') ||
+    text.includes('etimedout') ||
+    text.includes('epipe') ||
+    text.includes('enotfound') ||
+    text.includes('eai_again') ||
+    text.includes('ehostunreach') ||
+    text.includes('enetunreach') ||
+    text.includes('und_err_') ||
+    text.includes('other side closed') ||
+    text.includes('socket') ||
+    text.includes('network')
+  );
+}
+
 /**
  * Telegram Adapter with full text + multimedia (photo / voice / audio / document / video) support:
  * - Pure-JS Bot API client (Long Polling OR Webhook)
@@ -33,23 +96,117 @@ export class TelegramAdapter extends BaseChannelAdapter<TelegramChannelConfig> {
     return `${this.apiBase(cfg)}/bot${cfg.botToken}/${method}`;
   }
 
+  private createRequestSignal(
+    parentSignal: AbortSignal | undefined,
+    timeoutMs: number,
+  ): { signal: AbortSignal; cleanup: () => void; isTimedOut: () => boolean } {
+    const controller = new AbortController();
+    let timedOut = false;
+    const onParentAbort = () => controller.abort(parentSignal?.reason);
+    if (parentSignal) {
+      if (parentSignal.aborted) {
+        controller.abort(parentSignal.reason);
+      } else {
+        parentSignal.addEventListener('abort', onParentAbort, { once: true });
+      }
+    }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error(`Telegram request timeout after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+    return {
+      signal: controller.signal,
+      isTimedOut: () => timedOut,
+      cleanup: () => {
+        clearTimeout(timer);
+        if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
+      },
+    };
+  }
+
+  private async parseTelegramResponse<T>(method: string, res: Response): Promise<T> {
+    const text = await res.text();
+    let data:
+      | {
+          ok?: boolean;
+          result?: T;
+          description?: string;
+          error_code?: number;
+          parameters?: { retry_after?: number };
+        }
+      | undefined;
+    try {
+      data = text ? (JSON.parse(text) as typeof data) : undefined;
+    } catch {
+      throw new TelegramApiError(
+        `Telegram ${method} HTTP ${res.status}: ${text.slice(0, 160) || res.statusText || 'non-JSON response'}`,
+        res.status,
+      );
+    }
+    if (!data?.ok) {
+      const code = data?.error_code ?? res.status;
+      const retryAfter =
+        typeof data?.parameters?.retry_after === 'number' && data.parameters.retry_after > 0
+          ? data.parameters.retry_after
+          : undefined;
+      throw new TelegramApiError(
+        `Telegram ${method} failed (${code}): ${data?.description || res.statusText || ''}`.trim(),
+        code,
+        retryAfter,
+      );
+    }
+    return data.result as T;
+  }
+
   private async callApi<T = any>(
     cfg: TelegramChannelConfig,
     method: string,
     payload?: Record<string, unknown>,
     signal?: AbortSignal,
+    options?: { timeoutMs?: number; closeConnection?: boolean; maxRetries?: number },
   ): Promise<T> {
-    const res = await fetch(this.apiUrl(cfg, method), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload ?? {}),
-      signal,
-    });
-    const data = (await res.json()) as { ok: boolean; result?: T; description?: string; error_code?: number };
-    if (!data.ok) {
-      throw new Error(`Telegram ${method} failed (${data.error_code ?? res.status}): ${data.description || ''}`);
+    const timeoutMs = options?.timeoutMs ?? 20_000;
+    const maxRetries = options?.maxRetries ?? 2;
+    let attempt = 0;
+
+    while (true) {
+      const reqSig = this.createRequestSignal(signal, timeoutMs);
+      try {
+        const headers: Record<string, string> = { 'content-type': 'application/json' };
+        // Close long-poll / retried sockets so undici never reuses a proxy-dropped keep-alive connection
+        if (options?.closeConnection || attempt > 0) {
+          headers.connection = 'close';
+        }
+        const res = await fetch(this.apiUrl(cfg, method), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload ?? {}),
+          signal: reqSig.signal,
+        });
+        return await this.parseTelegramResponse<T>(method, res);
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        const normalizedErr = reqSig.isTimedOut()
+          ? new Error(`Telegram ${method} timed out after ${Math.round(timeoutMs / 1000)}s`)
+          : err;
+        if (attempt < maxRetries && isTransientTelegramError(normalizedErr)) {
+          attempt += 1;
+          const delayMs =
+            normalizedErr instanceof TelegramApiError && normalizedErr.retryAfterSec
+              ? normalizedErr.retryAfterSec * 1000
+              : 400 * attempt;
+          this.logger.warn(
+            `[dsh-imbot:telegram] ${method} transient error (retry ${attempt}/${maxRetries}): ${formatNetworkError(normalizedErr)}`,
+          );
+          await sleep(delayMs, signal);
+          continue;
+        }
+        throw normalizedErr;
+      } finally {
+        reqSig.cleanup();
+      }
     }
-    return data.result as T;
   }
 
   private async callMultipartApi<T = any>(
@@ -57,24 +214,47 @@ export class TelegramAdapter extends BaseChannelAdapter<TelegramChannelConfig> {
     method: string,
     form: FormData,
     signal?: AbortSignal,
+    options?: { timeoutMs?: number; maxRetries?: number },
   ): Promise<T> {
-    const res = await fetch(this.apiUrl(cfg, method), {
-      method: 'POST',
-      body: form,
-      signal,
-    });
-    const data = (await res.json()) as { ok: boolean; result?: T; description?: string; error_code?: number };
-    if (!data.ok) {
-      throw new Error(`Telegram ${method} failed (${data.error_code ?? res.status}): ${data.description || ''}`);
+    const timeoutMs = options?.timeoutMs ?? 60_000;
+    const maxRetries = options?.maxRetries ?? 1;
+    let attempt = 0;
+
+    while (true) {
+      const reqSig = this.createRequestSignal(signal, timeoutMs);
+      try {
+        const res = await fetch(this.apiUrl(cfg, method), {
+          method: 'POST',
+          headers: attempt > 0 ? { connection: 'close' } : undefined,
+          body: form,
+          signal: reqSig.signal,
+        });
+        return await this.parseTelegramResponse<T>(method, res);
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        const normalizedErr = reqSig.isTimedOut()
+          ? new Error(`Telegram ${method} upload timed out after ${Math.round(timeoutMs / 1000)}s`)
+          : err;
+        if (attempt < maxRetries && isTransientTelegramError(normalizedErr)) {
+          attempt += 1;
+          await sleep(500 * attempt, signal);
+          continue;
+        }
+        throw normalizedErr;
+      } finally {
+        reqSig.cleanup();
+      }
     }
-    return data.result as T;
   }
 
   protected async onStart(config: TelegramChannelConfig, signal: AbortSignal): Promise<void> {
     if (!config.botToken) {
       throw new Error('Telegram 渠道需要配置 Bot Token');
     }
-    const me = await this.callApi<{ id: number; username?: string; first_name?: string }>(config, 'getMe', {}, signal);
+    const me = await this.callApi<{ id: number; username?: string; first_name?: string }>(config, 'getMe', {}, signal, {
+      timeoutMs: 15_000,
+      maxRetries: 2,
+    });
     this.botId = String(me.id);
     this.botUsername = me.username || '';
     this.botName = me.username ? `@${me.username}` : me.first_name || 'Telegram Bot';
@@ -85,9 +265,11 @@ export class TelegramAdapter extends BaseChannelAdapter<TelegramChannelConfig> {
     }
 
     // Clear any stale webhook before starting long polling to avoid 409 conflicts (bounded 5s timeout)
-    await this.callApi(config, 'deleteWebhook', { drop_pending_updates: false }, AbortSignal.timeout(5000)).catch(
-      () => {},
-    );
+    await this.callApi(config, 'deleteWebhook', { drop_pending_updates: false }, signal, {
+      timeoutMs: 5_000,
+      closeConnection: true,
+      maxRetries: 0,
+    }).catch(() => {});
     this.setState('connected');
     void this.runPollingLoop(config, signal);
   }
@@ -101,16 +283,23 @@ export class TelegramAdapter extends BaseChannelAdapter<TelegramChannelConfig> {
     let attempt = 0;
 
     while (!signal.aborted) {
+      // Keep long-poll under 20s to avoid 25-30s NAT/proxy idle disconnects, and recover fast (5s) after errors
+      const pollTimeoutSec = this.state === 'connected' ? 15 : 5;
       try {
         const updates = await this.callApi<any[]>(
           config,
           'getUpdates',
           {
             offset: offset > 0 ? offset : undefined,
-            timeout: 30,
+            timeout: pollTimeoutSec,
             allowed_updates: ['message', 'callback_query'],
           },
           signal,
+          {
+            timeoutMs: (pollTimeoutSec + 15) * 1000,
+            closeConnection: true,
+            maxRetries: 0,
+          },
         );
         attempt = 0;
         if (this.state !== 'connected') this.setState('connected');
@@ -125,13 +314,25 @@ export class TelegramAdapter extends BaseChannelAdapter<TelegramChannelConfig> {
       } catch (err) {
         if (signal.aborted) return;
         attempt += 1;
-        const rawMsg = err instanceof Error ? err.message : String(err);
-        const msg = rawMsg.includes('(409)')
+        const rawMsg = formatNetworkError(err);
+        const isConflict = err instanceof TelegramApiError ? err.errorCode === 409 : rawMsg.includes('(409)');
+        const transient = !isConflict && isTransientTelegramError(err);
+        const msg = isConflict
           ? '409 冲突：该 Bot Token 正被其他程序/设备（如 OpenClaw 或旧进程）同时轮询，请停掉另一处或用 @BotFather 新建专用 Bot。'
           : rawMsg;
+
+        // Absorb isolated proxy/NAT disconnects silently for the first 2 retries; surface real outages at >=3 or fatal errors
+        if (transient && attempt <= 2) {
+          this.logger.debug?.(`[dsh-imbot:telegram] Transient polling hiccup #${attempt}, retrying: ${msg}`);
+          await sleep(attempt === 1 ? 400 : 1200, signal);
+          continue;
+        }
+
         this.logger.warn(`[dsh-imbot:telegram] Polling retry #${attempt}: ${msg}`);
         this.setState('error', msg);
-        await sleep(backoffMs(attempt, 1500, 30_000), signal);
+        const retryAfterMs =
+          err instanceof TelegramApiError && err.retryAfterSec ? err.retryAfterSec * 1000 : undefined;
+        await sleep(retryAfterMs ?? backoffMs(attempt, 1500, 30_000), signal);
       }
     }
   }
@@ -305,7 +506,10 @@ export class TelegramAdapter extends BaseChannelAdapter<TelegramChannelConfig> {
   async sendTyping(chatId: string): Promise<void> {
     const cfg = this.getConfig();
     if (!cfg.botToken) return;
-    await this.callApi(cfg, 'sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
+    await this.callApi(cfg, 'sendChatAction', { chat_id: chatId, action: 'typing' }, undefined, {
+      timeoutMs: 8_000,
+      maxRetries: 0,
+    }).catch(() => {});
   }
 
   private buildReplyMarkup(buttons?: OutboundMessage['buttons']): Record<string, unknown> | undefined {

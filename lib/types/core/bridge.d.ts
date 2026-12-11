@@ -35,6 +35,11 @@ export declare class DshImBridge implements CommandHost {
     private finalizeDelivery;
     private sendChunked;
     private buildUserMessage;
+    private getAgents;
+    private getWorkspace;
+    private getAgentPresets;
+    private getDefaultModel;
+    private getAttachments;
     private resolveWorkspacePath;
     private composePresetSetup;
     private ensureAgentForChat;

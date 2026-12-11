@@ -23,4 +23,5 @@ export declare function registerImBotHttpRoutes(params: {
     store: ImBotStore;
     approvals: ApprovalBridge;
     controller: ApiChannelController;
+    ensureReady?: () => Promise<void>;
 }): () => void;

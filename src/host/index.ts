@@ -15,9 +15,7 @@ export interface PluginConfig {
   autoStart?: boolean;
 }
 
-export const inject = {
-  optional: ['agents', 'sessions', 'httpServer', 'workspace', 'agentPresets', 'agentDefaultModel', 'approval', 'attachments'],
-};
+export const inject: string[] = [];
 
 /**
  * Runtime controller exposed on ctx for programmatic inspection and testing.
@@ -26,7 +24,8 @@ export class ImBotRuntime {
   readonly store: ImBotStore;
   readonly registry: ChannelRegistry;
   readonly bridge: DshImBridge;
-  private disposeHttp?: () => void;
+  private started = false;
+  private startPromise: Promise<void> | null = null;
 
   constructor(
     private readonly ctx: DshContext,
@@ -44,31 +43,45 @@ export class ImBotRuntime {
     this.bridge = new DshImBridge(ctx, this.store, this.registry);
   }
 
+  async ensureLoaded(): Promise<void> {
+    if (this.started) return;
+    if (!this.startPromise) {
+      this.startPromise = this.start();
+    }
+    return this.startPromise;
+  }
+
   async start(): Promise<void> {
+    if (this.started) return;
     await this.store.load();
     this.bridge.install();
-    this.disposeHttp = registerImBotHttpRoutes({
-      ctx: this.ctx,
-      prefix: this.config.apiPrefix || '/api/imbot',
-      store: this.store,
-      approvals: this.bridge.approvals,
-      controller: this.registry,
-    });
 
     if (this.config.autoStart !== false) {
       await this.registry.startEnabled();
     }
+    this.started = true;
 
     this.ctx.logger.info(
       `[dsh-imbot] Ready (dataDir=${this.store.dataDir}, apiPrefix=${this.config.apiPrefix || '/api/imbot'}).`,
     );
   }
 
+  mountHttpRoutes(httpCtx: DshContext): () => void {
+    return registerImBotHttpRoutes({
+      ctx: httpCtx,
+      prefix: this.config.apiPrefix || '/api/imbot',
+      store: this.store,
+      approvals: this.bridge.approvals,
+      controller: this.registry,
+      ensureReady: () => this.ensureLoaded(),
+    });
+  }
+
   async dispose(): Promise<void> {
-    this.disposeHttp?.();
-    this.disposeHttp = undefined;
     await this.registry.stopAll();
     await this.bridge.dispose();
+    this.started = false;
+    this.startPromise = null;
     this.ctx.logger.info('[dsh-imbot] Stopped.');
   }
 }
@@ -80,13 +93,22 @@ export function apply(ctx: DshContext, config: PluginConfig = {}): void {
   const runtime = new ImBotRuntime(ctx, config);
 
   ctx.effect(() => {
-    void runtime.start().catch((err) => {
+    void runtime.ensureLoaded().catch((err) => {
       ctx.logger.error('[dsh-imbot] Initialization failed:', err);
     });
     return () => {
       void runtime.dispose();
     };
   }, 'dsh-imbot: runtime');
+
+  // Reactively mount HTTP/Webhook/OneBot routes as soon as `httpServer` becomes available
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['httpServer'], (httpCtx) => {
+      httpCtx.effect(() => runtime.mountHttpRoutes(httpCtx), 'dsh-imbot: http routes');
+    });
+  } else if (ctx.httpServer) {
+    ctx.effect(() => runtime.mountHttpRoutes(ctx), 'dsh-imbot: http routes');
+  }
 }
 
 export * from '../shared/types.js';

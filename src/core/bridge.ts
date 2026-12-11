@@ -468,8 +468,7 @@ export class DshImBridge implements CommandHost {
       textLines.push(`${prefix}${msg.text.trim()}`);
     }
 
-    const attachmentStore =
-      this.ctx.attachments ?? this.ctx.get?.<NonNullable<DshContext['attachments']>>('attachments');
+    const attachmentStore = this.getAttachments();
     const supportedRaster = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 
     if (msg.attachments && msg.attachments.length > 0) {
@@ -529,12 +528,32 @@ export class DshImBridge implements CommandHost {
     });
   }
 
+  private getAgents() {
+    return this.ctx.get?.<NonNullable<DshContext['agents']>>('agents') ?? this.ctx.agents;
+  }
+
+  private getWorkspace() {
+    return this.ctx.get?.<NonNullable<DshContext['workspace']>>('workspace') ?? this.ctx.workspace;
+  }
+
+  private getAgentPresets() {
+    return this.ctx.get?.<NonNullable<DshContext['agentPresets']>>('agentPresets') ?? this.ctx.agentPresets;
+  }
+
+  private getDefaultModel() {
+    return this.ctx.get?.<NonNullable<DshContext['agentDefaultModel']>>('agentDefaultModel') ?? this.ctx.agentDefaultModel;
+  }
+
+  private getAttachments() {
+    return this.ctx.get?.<NonNullable<DshContext['attachments']>>('attachments') ?? this.ctx.attachments;
+  }
+
   private resolveWorkspacePath(binding?: ChatBinding, channelCfg?: BaseChannelConfig): string {
     const candidates = [
       binding?.workspacePath,
       channelCfg?.defaultWorkspace,
       this.store.getConfig().global.defaultWorkspace,
-      this.ctx.workspace?.list()?.[0]?.path,
+      this.getWorkspace()?.list()?.[0]?.path,
       process.cwd(),
     ];
     for (const c of candidates) {
@@ -547,7 +566,7 @@ export class DshImBridge implements CommandHost {
     agentPreset?: string;
     setup?: (agentCtx: DshContext) => Promise<void>;
   }> {
-    const presets = this.ctx.agentPresets ?? this.ctx.get?.<NonNullable<DshContext['agentPresets']>>('agentPresets');
+    const presets = this.getAgentPresets();
     if (!presets) return {};
     try {
       const resolved = await presets.resolve(presetId || undefined);
@@ -567,7 +586,7 @@ export class DshImBridge implements CommandHost {
     msg: InboundMessage,
     channelCfg: BaseChannelConfig,
   ): Promise<{ agent: DshAgent; binding: ChatBinding }> {
-    const agents = this.ctx.agents ?? this.ctx.get?.<NonNullable<DshContext['agents']>>('agents');
+    const agents = this.getAgents();
     if (!agents) {
       throw new Error('DSH agents 服务不可用（ctx.agents 未挂载）');
     }
@@ -576,7 +595,7 @@ export class DshImBridge implements CommandHost {
     const cwd = this.resolveWorkspacePath(binding, channelCfg);
     const presetId = binding?.presetId || channelCfg.defaultPreset || this.store.getConfig().global.defaultPreset || undefined;
 
-    const defaultSelection = this.ctx.agentDefaultModel?.currentSelection();
+    const defaultSelection = this.getDefaultModel()?.currentSelection();
     const agentOptions = {
       provider: binding?.provider || defaultSelection?.provider,
       model: binding?.model || defaultSelection?.model,
@@ -609,9 +628,10 @@ export class DshImBridge implements CommandHost {
     if (!existsSync(cwd)) {
       await mkdir(cwd, { recursive: true });
     }
-    if (this.ctx.workspace) {
+    const wsSvc = this.getWorkspace();
+    if (wsSvc) {
       try {
-        await this.ctx.workspace.create(cwd);
+        await wsSvc.create(cwd);
       } catch {
         // workspace creation failure is non-fatal
       }
@@ -663,7 +683,7 @@ export class DshImBridge implements CommandHost {
   async stopChatAgent(msg: InboundMessage): Promise<string> {
     const binding = this.store.getBinding(msg.platform, msg.chatId);
     if (!binding) return '当前没有正在运行的会话。';
-    const live = this.ctx.agents?.get(binding.sessionId);
+    const live = this.getAgents()?.get(binding.sessionId);
     if (!live || live.status !== 'running') {
       return '当前会话处于空闲状态，无需中止。';
     }
@@ -672,7 +692,8 @@ export class DshImBridge implements CommandHost {
   }
 
   async switchWorkspace(msg: InboundMessage, target: string): Promise<string> {
-    const list = this.ctx.workspace?.list() ?? [];
+    const wsSvc = this.getWorkspace();
+    const list = wsSvc?.list() ?? [];
     let resolvedPath = target;
     const num = Number(target);
     if (Number.isInteger(num) && num >= 1 && num <= list.length) {
@@ -683,8 +704,8 @@ export class DshImBridge implements CommandHost {
     if (!existsSync(resolvedPath)) {
       return `❌ 目录不存在：\`${resolvedPath}\``;
     }
-    if (this.ctx.workspace) {
-      await this.ctx.workspace.create(resolvedPath).catch(() => {});
+    if (wsSvc) {
+      await wsSvc.create(resolvedPath).catch(() => {});
     }
 
     const prev = this.store.getBinding(msg.platform, msg.chatId);
@@ -710,7 +731,7 @@ export class DshImBridge implements CommandHost {
   async switchModel(msg: InboundMessage, target: string): Promise<string> {
     const prev = this.store.getBinding(msg.platform, msg.chatId);
     const channelCfg = this.store.getChannelConfig(msg.platform) as BaseChannelConfig;
-    const def = this.ctx.agentDefaultModel?.currentSelection();
+    const def = this.getDefaultModel()?.currentSelection();
 
     let provider = prev?.provider || def?.provider;
     let model = target.trim();
@@ -791,8 +812,8 @@ export class DshImBridge implements CommandHost {
 
   async getChatStatus(msg: InboundMessage): Promise<string> {
     const binding = this.store.getBinding(msg.platform, msg.chatId);
-    const live = binding ? this.ctx.agents?.get(binding.sessionId) : undefined;
-    const def = this.ctx.agentDefaultModel?.currentSelection();
+    const live = binding ? this.getAgents()?.get(binding.sessionId) : undefined;
+    const def = this.getDefaultModel()?.currentSelection();
     const pending = this.approvals
       .listPending()
       .filter((a) => a.platform === msg.platform && a.chatId === msg.chatId);

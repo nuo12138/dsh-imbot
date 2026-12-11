@@ -68,7 +68,8 @@ export async function tryHandleSlashCommand(
     case '/workspace':
     case '/ws': {
       if (!arg) {
-        const list = ctx.workspace?.list() ?? [];
+        const wsSvc = ctx.get?.<NonNullable<DshContext['workspace']>>('workspace') ?? ctx.workspace;
+        const list = wsSvc?.list() ?? [];
         const binding = store.getBinding(msg.platform, msg.chatId);
         const lines = ['📁 **工作区列表**'];
         if (binding?.workspacePath) {
@@ -91,7 +92,8 @@ export async function tryHandleSlashCommand(
     case '/model': {
       if (!arg) {
         const binding = store.getBinding(msg.platform, msg.chatId);
-        const def = ctx.agentDefaultModel?.currentSelection();
+        const defSvc = ctx.get?.<NonNullable<DshContext['agentDefaultModel']>>('agentDefaultModel') ?? ctx.agentDefaultModel;
+        const def = defSvc?.currentSelection();
         const curProvider = binding?.provider || def?.provider || '(DSH默认)';
         const curModel = binding?.model || def?.model || '(DSH默认)';
         return {
@@ -104,7 +106,8 @@ export async function tryHandleSlashCommand(
 
     case '/preset': {
       if (!arg) {
-        const presets = (await ctx.agentPresets?.list().catch(() => [])) ?? [];
+        const presetSvc = ctx.get?.<NonNullable<DshContext['agentPresets']>>('agentPresets') ?? ctx.agentPresets;
+        const presets = (await presetSvc?.list().catch(() => [])) ?? [];
         const lines = ['🧩 **Agent 预设列表**'];
         if (presets.length === 0) {
           lines.push('当前 DSH 未配置预设列表。');

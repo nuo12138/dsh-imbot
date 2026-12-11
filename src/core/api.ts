@@ -45,8 +45,9 @@ export function registerImBotHttpRoutes(params: {
   store: ImBotStore;
   approvals: ApprovalBridge;
   controller: ApiChannelController;
+  ensureReady?: () => Promise<void>;
 }): () => void {
-  const { ctx, store, approvals, controller } = params;
+  const { ctx, store, approvals, controller, ensureReady } = params;
   const prefix = params.prefix.replace(/\/+$/, '') || '/api/imbot';
   const httpServer = ctx.httpServer ?? ctx.get?.<NonNullable<DshContext['httpServer']>>('httpServer');
 
@@ -75,6 +76,9 @@ export function registerImBotHttpRoutes(params: {
       kind: 'prefix',
       path: prefix,
       handler: async (req, res) => {
+        if (ensureReady) {
+          await ensureReady();
+        }
         const url = new URL(req.url ?? '/', 'http://127.0.0.1');
         const subPath = url.pathname.slice(prefix.length) || '/';
         const method = (req.method ?? 'GET').toUpperCase();
@@ -107,9 +111,12 @@ export function registerImBotHttpRoutes(params: {
         try {
           // GET /api/imbot/state
           if (method === 'GET' && subPath === '/state') {
-            const presets = (await ctx.agentPresets?.list().catch(() => [])) ?? [];
-            const workspaces = ctx.workspace?.list() ?? [];
-            const defaultModel = ctx.agentDefaultModel?.currentSelection();
+            const agentPresetsSvc = ctx.get?.<NonNullable<DshContext['agentPresets']>>('agentPresets') ?? ctx.agentPresets;
+            const workspaceSvc = ctx.get?.<NonNullable<DshContext['workspace']>>('workspace') ?? ctx.workspace;
+            const defaultModelSvc = ctx.get?.<NonNullable<DshContext['agentDefaultModel']>>('agentDefaultModel') ?? ctx.agentDefaultModel;
+            const presets = (await agentPresetsSvc?.list().catch(() => [])) ?? [];
+            const workspaces = workspaceSvc?.list() ?? [];
+            const defaultModel = defaultModelSvc?.currentSelection();
             sendJson(res, 200, {
               ok: true,
               data: {

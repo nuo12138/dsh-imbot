@@ -233,7 +233,13 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   });
-  const json = (await res.json()) as { ok: boolean; data?: T; error?: string; message?: string };
+  const text = await res.text();
+  let json: { ok?: boolean; data?: T; error?: string; message?: string };
+  try {
+    json = JSON.parse(text) as { ok?: boolean; data?: T; error?: string; message?: string };
+  } catch {
+    throw new Error(`HTTP ${res.status}: ${text.slice(0, 160) || res.statusText}`);
+  }
   if (!res.ok || !json.ok) {
     throw new Error(json.error || json.message || `HTTP ${res.status}`);
   }

@@ -11,9 +11,7 @@ export interface PluginConfig {
     /** Automatically start enabled IM channels on plugin mount (default: true) */
     autoStart?: boolean;
 }
-export declare const inject: {
-    optional: string[];
-};
+export declare const inject: string[];
 /**
  * Runtime controller exposed on ctx for programmatic inspection and testing.
  */
@@ -23,9 +21,12 @@ export declare class ImBotRuntime {
     readonly store: ImBotStore;
     readonly registry: ChannelRegistry;
     readonly bridge: DshImBridge;
-    private disposeHttp?;
+    private started;
+    private startPromise;
     constructor(ctx: DshContext, config?: PluginConfig);
+    ensureLoaded(): Promise<void>;
     start(): Promise<void>;
+    mountHttpRoutes(httpCtx: DshContext): () => void;
     dispose(): Promise<void>;
 }
 /**
@@ -40,9 +41,7 @@ export { ApprovalBridge } from '../core/approval.js';
 export { ChannelRegistry } from '../adapters/registry.js';
 declare const _default: {
     name: string;
-    inject: {
-        optional: string[];
-    };
+    inject: string[];
     apply: typeof apply;
 };
 export default _default;

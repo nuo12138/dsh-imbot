@@ -1,6 +1,6 @@
 {
   "name": "dsh-imbot",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Multi-platform IM Bot bridge plugin for DeepSeek Harness (WeChat, Feishu, WeCom, DingTalk, QQ, Telegram, WhatsApp, Slack, Discord, Matrix)",
   "license": "MIT",
   "homepage": "https://github.com/nuo12138/dsh-imbot#readme",
@@ -50,6 +50,8 @@
       "platform": "web",
       "inject": [
         "@deepseek-ai/dsh-client-runtime",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
         "@deepseek-ai/dsh-client-ui-settings",
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-connection"

@@ -35,25 +35,39 @@ interface ApiStatePayload {
   defaultModel?: { provider: string; model: string };
 }
 
+const PANEL_ID = 'imbot';
 const STYLE_ID = 'dsh-imbot/settings.css';
 const STYLES = `
+.imbot-page {
+  height: 100%;
+  width: 100%;
+  overflow-y: auto;
+  box-sizing: border-box;
+  padding: 28px 36px 40px;
+}
+.imbot-page-inner {
+  max-width: 1080px;
+  margin: 0 auto;
+}
 .imbot-root {
   display: flex;
   flex-direction: column;
   gap: 16px;
   font-size: 13px;
-  color: var(--dsw-alias-text-primary, #1f2937);
+  color: var(--dsw-alias-label-primary, var(--dsw-alias-text-primary, #1f2937));
   padding-bottom: 24px;
+  min-width: 0;
 }
 .imbot-header {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
+  flex-wrap: wrap;
   gap: 12px;
   border-bottom: 1px solid var(--dsw-alias-border-primary, rgba(128,128,128,0.22));
   padding-bottom: 12px;
 }
-.imbot-title { font-size: 16px; font-weight: 600; margin: 0 0 4px 0; }
+.imbot-title { font-size: 18px; font-weight: 600; margin: 0 0 4px 0; }
 .imbot-sub { font-size: 12px; opacity: 0.72; margin: 0; }
 .imbot-tabs {
   display: flex;
@@ -62,7 +76,7 @@ const STYLES = `
 }
 .imbot-tab {
   padding: 6px 12px;
-  border-radius: 6px;
+  border-radius: 8px;
   border: 1px solid var(--dsw-alias-border-primary, rgba(128,128,128,0.25));
   background: transparent;
   color: inherit;
@@ -76,19 +90,24 @@ const STYLES = `
 }
 .imbot-layout {
   display: grid;
-  grid-template-columns: 220px 1fr;
-  gap: 16px;
-  min-height: 460px;
+  grid-template-columns: 240px minmax(0, 1fr);
+  gap: 18px;
+  min-height: 520px;
 }
-@media (max-width: 760px) {
-  .imbot-layout { grid-template-columns: 1fr; }
+.imbot-layout.compact {
+  grid-template-columns: 185px minmax(0, 1fr);
+  gap: 12px;
+}
+@media (max-width: 720px) {
+  .imbot-layout, .imbot-layout.compact { grid-template-columns: 1fr; }
 }
 .imbot-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
   border-right: 1px solid var(--dsw-alias-border-primary, rgba(128,128,128,0.2));
   padding-right: 12px;
+  min-width: 0;
 }
 .imbot-group-label {
   font-size: 11px;
@@ -101,6 +120,7 @@ const STYLES = `
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
   padding: 8px 10px;
   border-radius: 8px;
   border: 1px solid transparent;
@@ -108,12 +128,13 @@ const STYLES = `
   color: inherit;
   cursor: pointer;
   text-align: left;
+  min-width: 0;
 }
 .imbot-item:hover {
-  background: var(--dsw-alias-bg-hover, rgba(128,128,128,0.1));
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.1));
 }
 .imbot-item.active {
-  background: var(--dsw-alias-bg-active, rgba(79,110,247,0.14));
+  background: var(--dsw-specific-sidebar-nav-item-active, rgba(79,110,247,0.14));
   border-color: var(--dsw-alias-brand-primary, #4f6ef7);
 }
 .imbot-dot {
@@ -122,6 +143,7 @@ const STYLES = `
   border-radius: 50%;
   display: inline-block;
   margin-right: 8px;
+  flex: none;
 }
 .imbot-dot.connected { background: #22c55e; }
 .imbot-dot.connecting, .imbot-dot.qr_required { background: #f59e0b; }
@@ -129,24 +151,26 @@ const STYLES = `
 .imbot-dot.disabled, .imbot-dot.disconnected { background: #9ca3af; }
 .imbot-card {
   border: 1px solid var(--dsw-alias-border-primary, rgba(128,128,128,0.22));
-  border-radius: 10px;
-  padding: 14px;
+  border-radius: 12px;
+  padding: 16px 18px;
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
 }
 .imbot-row {
   display: grid;
-  grid-template-columns: 150px 1fr;
+  grid-template-columns: 148px minmax(0, 1fr);
   gap: 10px;
   align-items: center;
 }
 .imbot-label { font-size: 12px; font-weight: 500; opacity: 0.85; }
 .imbot-input, .imbot-select, .imbot-textarea {
   width: 100%;
+  min-width: 0;
   box-sizing: border-box;
-  padding: 6px 10px;
-  border-radius: 6px;
+  padding: 7px 10px;
+  border-radius: 8px;
   border: 1px solid var(--dsw-alias-border-primary, rgba(128,128,128,0.32));
   background: var(--dsw-alias-bg-input, transparent);
   color: inherit;
@@ -159,13 +183,14 @@ const STYLES = `
   align-items: center;
 }
 .imbot-btn {
-  padding: 6px 12px;
-  border-radius: 6px;
+  padding: 6px 13px;
+  border-radius: 8px;
   border: 1px solid var(--dsw-alias-border-primary, rgba(128,128,128,0.3));
   background: transparent;
   color: inherit;
   cursor: pointer;
   font-size: 12px;
+  white-space: nowrap;
 }
 .imbot-btn.primary {
   background: var(--dsw-alias-brand-primary, #4f6ef7);
@@ -180,30 +205,32 @@ const STYLES = `
 .imbot-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .imbot-hint {
   font-size: 12px;
-  padding: 8px 10px;
-  border-radius: 6px;
+  padding: 9px 12px;
+  border-radius: 8px;
   background: rgba(79,110,247,0.08);
   line-height: 1.5;
 }
 .imbot-err {
   font-size: 12px;
-  padding: 8px 10px;
-  border-radius: 6px;
+  padding: 9px 12px;
+  border-radius: 8px;
   background: rgba(239,68,68,0.12);
   color: #ef4444;
+  word-break: break-word;
 }
 .imbot-qr-box {
   display: flex;
   align-items: center;
-  gap: 14px;
-  padding: 12px;
-  border-radius: 8px;
+  flex-wrap: wrap;
+  gap: 16px;
+  padding: 14px;
+  border-radius: 10px;
   border: 1px dashed var(--dsw-alias-border-primary, rgba(128,128,128,0.4));
 }
 .imbot-qr-img {
-  width: 168px;
-  height: 168px;
-  border-radius: 6px;
+  width: 180px;
+  height: 180px;
+  border-radius: 8px;
   background: #fff;
   padding: 6px;
 }
@@ -212,6 +239,7 @@ const STYLES = `
   padding: 2px 7px;
   border-radius: 99px;
   background: rgba(128,128,128,0.15);
+  white-space: nowrap;
 }
 `;
 
@@ -317,8 +345,31 @@ const STATE_LABELS: Record<string, string> = {
   disabled: '未启用',
 };
 
-function ImBotSettingsSection(props: { connection?: ClientConnectionLike }) {
+function ImBotPanelIcon({ size = 16 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="3" y="6" width="18" height="12" rx="4" />
+      <circle cx="9" cy="12" r="1.4" fill="currentColor" stroke="none" />
+      <circle cx="15" cy="12" r="1.4" fill="currentColor" stroke="none" />
+      <path d="M12 3v3" />
+      <path d="M8 21l2-3h4l2 3" />
+    </svg>
+  );
+}
+
+function ImBotSettingsSection(props: { connection?: ClientConnectionLike; fullPage?: boolean }) {
   const connection = props.connection;
+  const fullPage = Boolean(props.fullPage);
   const [tab, setTab] = useState<'channels' | 'global' | 'sessions'>('channels');
   const [selectedPlatform, setSelectedPlatform] = useState<PlatformId>('wechat');
   const [state, setState] = useState<ApiStatePayload | null>(null);
@@ -739,7 +790,7 @@ function ImBotSettingsSection(props: { connection?: ClientConnectionLike }) {
   const cnPlatforms = state.descriptors.filter((d) => d.region === 'cn');
   const globalPlatforms = state.descriptors.filter((d) => d.region === 'global');
 
-  return (
+  const content = (
     <div className="imbot-root">
       <div className="imbot-header">
         <div>
@@ -763,7 +814,7 @@ function ImBotSettingsSection(props: { connection?: ClientConnectionLike }) {
       {notice && <div className="imbot-hint">✅ {notice}</div>}
 
       {tab === 'channels' && draftChannel && descriptor && status && (
-        <div className="imbot-layout">
+        <div className={`imbot-layout ${fullPage ? '' : 'compact'}`}>
           <div className="imbot-list">
             <div className="imbot-group-label">国内主流 IM</div>
             {cnPlatforms.map((p) => {
@@ -1190,6 +1241,15 @@ function ImBotSettingsSection(props: { connection?: ClientConnectionLike }) {
       )}
     </div>
   );
+
+  if (fullPage) {
+    return (
+      <div className="imbot-page">
+        <div className="imbot-page-inner">{content}</div>
+      </div>
+    );
+  }
+  return content;
 }
 
 export const inject = ['slots', 'locale', 'connection'];
@@ -1199,15 +1259,42 @@ export function apply(ctx: any): void {
   const t = ctx.locale.bind(NS);
   const connection = typeof ctx.get === 'function' ? ctx.get('connection') : ctx.connection;
 
+  // 1. Primary entry: Left main sidebar under "插件" (order: 0) + full-width main page
+  ctx.slots.inject('main', () =>
+    ctx.slots.register(
+      {
+        name: 'main',
+        key: PANEL_ID,
+        locale: NS,
+        inject: () => ({ connection, fullPage: true }),
+      },
+      ImBotSettingsSection,
+    ),
+  );
+
+  ctx.slots.inject('sidebar.panellist', () =>
+    ctx.slots.register(
+      {
+        name: 'sidebar.panellist',
+        id: PANEL_ID,
+        order: 5,
+        label: () => t('nav'),
+        locale: NS,
+      },
+      ImBotPanelIcon,
+    ),
+  );
+
+  // 2. Secondary entry: Keep Settings -> IM Bot available as well
   ctx.slots.inject('settings.section', () =>
     ctx.slots.register(
       {
         name: 'settings.section',
-        id: 'imbot',
+        id: PANEL_ID,
         order: 60,
         label: () => t('nav'),
         locale: NS,
-        inject: () => ({ connection }),
+        inject: () => ({ connection, fullPage: false }),
       },
       ImBotSettingsSection,
     ),

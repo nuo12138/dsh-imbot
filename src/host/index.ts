@@ -3,6 +3,7 @@ import { registerImBotHttpRoutes } from '../core/api.js';
 import { DshImBridge } from '../core/bridge.js';
 import { dispatchImBotRpc, type ImBotRpcResult } from '../core/rpc.js';
 import { ImBotStore } from '../core/store.js';
+import { getOptionalService } from '../core/utils.js';
 import { ChannelRegistry } from '../adapters/registry.js';
 
 export const name = 'dsh-imbot';
@@ -98,8 +99,7 @@ export class ImBotRuntime {
   }
 
   mountConnectionRpc(connCtx: DshContext): () => void {
-    const conn = (connCtx.get?.<DshHostConnection>('connection') ??
-      (connCtx as unknown as { connection?: DshHostConnection }).connection);
+    const conn = getOptionalService<DshHostConnection>(connCtx, 'connection');
     if (!conn) return () => {};
 
     const disposers: Array<() => void> = [];
@@ -230,7 +230,7 @@ export function apply(ctx: DshContext, config: PluginConfig = {}): void {
     ctx.inject(['httpServer'], (httpCtx) => {
       httpCtx.effect(() => runtime.mountHttpRoutes(httpCtx), 'dsh-imbot: http routes');
     });
-  } else if (ctx.httpServer) {
+  } else if (getOptionalService(ctx, 'httpServer')) {
     ctx.effect(() => runtime.mountHttpRoutes(ctx), 'dsh-imbot: http routes');
   }
 }

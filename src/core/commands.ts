@@ -1,6 +1,7 @@
 import type { DshContext, InboundMessage } from '../shared/types.js';
 import type { ApprovalBridge } from './approval.js';
 import type { ImBotStore } from './store.js';
+import { getOptionalService } from './utils.js';
 
 export interface CommandHost {
   resetChatSession(msg: InboundMessage): Promise<string>;
@@ -68,7 +69,7 @@ export async function tryHandleSlashCommand(
     case '/workspace':
     case '/ws': {
       if (!arg) {
-        const wsSvc = ctx.get?.<NonNullable<DshContext['workspace']>>('workspace') ?? ctx.workspace;
+        const wsSvc = getOptionalService<NonNullable<DshContext['workspace']>>(ctx, 'workspace');
         const list = wsSvc?.list() ?? [];
         const binding = store.getBinding(msg.platform, msg.chatId);
         const lines = ['📁 **工作区列表**'];
@@ -92,7 +93,7 @@ export async function tryHandleSlashCommand(
     case '/model': {
       if (!arg) {
         const binding = store.getBinding(msg.platform, msg.chatId);
-        const defSvc = ctx.get?.<NonNullable<DshContext['agentDefaultModel']>>('agentDefaultModel') ?? ctx.agentDefaultModel;
+        const defSvc = getOptionalService<NonNullable<DshContext['agentDefaultModel']>>(ctx, 'agentDefaultModel');
         const def = defSvc?.currentSelection();
         const curProvider = binding?.provider || def?.provider || '(DSH默认)';
         const curModel = binding?.model || def?.model || '(DSH默认)';
@@ -106,7 +107,7 @@ export async function tryHandleSlashCommand(
 
     case '/preset': {
       if (!arg) {
-        const presetSvc = ctx.get?.<NonNullable<DshContext['agentPresets']>>('agentPresets') ?? ctx.agentPresets;
+        const presetSvc = getOptionalService<NonNullable<DshContext['agentPresets']>>(ctx, 'agentPresets');
         const presets = (await presetSvc?.list().catch(() => [])) ?? [];
         const lines = ['🧩 **Agent 预设列表**'];
         if (presets.length === 0) {

@@ -259,3 +259,70 @@ test('DshImBridge: slash commands, streaming delivery, access policy, and remote
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('Cordis v4 strict proxy safety: /api/imbot.rpc never reads ctx.<service> directly when ctx.get exists', async () => {
+  const { apply } = await import('../src/host/index.js');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-imbot-strict-cordis-'));
+  try {
+    let fetchHandler: ((req: Request) => Promise<Response>) | null = null;
+    const fakeConn = {
+      fetch: {
+        register(route: { path: string; fetch: (req: Request) => Promise<Response> }) {
+          if (route.path === '/api/imbot.rpc') fetchHandler = route.fetch;
+          return () => {};
+        },
+      },
+    };
+    const strictServices = new Set([
+      'workspace',
+      'agents',
+      'agentPresets',
+      'agentDefaultModel',
+      'attachments',
+      'httpServer',
+      'connection',
+    ]);
+    const baseCtx: any = {
+      logger: { info() {}, warn() {}, error() {}, debug() {} },
+      effect(fn: () => any) {
+        fn();
+        return () => {};
+      },
+      on() {
+        return () => {};
+      },
+      get(name: string) {
+        return name === 'connection' ? fakeConn : undefined;
+      },
+      inject(deps: string[], cb: (c: any) => void) {
+        if (deps.length === 1 && deps[0] === 'connection') cb(strictProxy);
+      },
+    };
+    const strictProxy: DshContext = new Proxy(baseCtx, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && strictServices.has(prop)) {
+          throw new Error(`cannot get property "${prop}" without inject`);
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    apply(strictProxy, { dataDir: dir, autoStart: false });
+    assert.ok(fetchHandler, '/api/imbot.rpc must register cleanly under strict Cordis v4 proxy');
+
+    const res = await fetchHandler!(
+      new Request('http://127.0.0.1/api/imbot.rpc', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ endpoint: 'state', payload: {} }),
+      }),
+    );
+    assert.equal(res.status, 200);
+    const json = (await res.json()) as { ok: boolean; value: { descriptors: unknown[]; workspaces: unknown[] } };
+    assert.equal(json.ok, true);
+    assert.equal(json.value.descriptors.length, 10);
+    assert.deepEqual(json.value.workspaces, []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

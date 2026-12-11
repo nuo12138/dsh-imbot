@@ -60,3 +60,11 @@ export declare function decodeFeishuFrame(buf: Uint8Array): FeishuPbFrame;
 export declare function redactSecret(value: string): string;
 /** Strip leading @mentions cleanly from group chat text. */
 export declare function stripMentions(text: string): string;
+/**
+ * Cordis v4 safe optional-service reader:
+ * When `ctx.get` exists (real Cordis context), NEVER fall back to `ctx[name]`,
+ * because Cordis v4 throws `cannot get property "<name>" without inject` on direct access.
+ */
+export declare function getOptionalService<T>(ctx: {
+    get?: <U = unknown>(name: string) => U | undefined;
+}, name: string): T | undefined;

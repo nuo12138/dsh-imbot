@@ -26,7 +26,7 @@ import { ApprovalBridge } from './approval.js';
 import { tryHandleSlashCommand, type CommandHost } from './commands.js';
 import { detectMimeType, extractOutboundMediaDirectives } from './media.js';
 import type { ImBotStore } from './store.js';
-import { splitMessageChunks } from './utils.js';
+import { getOptionalService, splitMessageChunks } from './utils.js';
 
 export interface OutboundAdapterPort {
   sendMessage(platform: PlatformId, message: OutboundMessage): Promise<SentMessageHandle>;
@@ -529,23 +529,23 @@ export class DshImBridge implements CommandHost {
   }
 
   private getAgents() {
-    return this.ctx.get?.<NonNullable<DshContext['agents']>>('agents') ?? this.ctx.agents;
+    return getOptionalService<NonNullable<DshContext['agents']>>(this.ctx, 'agents');
   }
 
   private getWorkspace() {
-    return this.ctx.get?.<NonNullable<DshContext['workspace']>>('workspace') ?? this.ctx.workspace;
+    return getOptionalService<NonNullable<DshContext['workspace']>>(this.ctx, 'workspace');
   }
 
   private getAgentPresets() {
-    return this.ctx.get?.<NonNullable<DshContext['agentPresets']>>('agentPresets') ?? this.ctx.agentPresets;
+    return getOptionalService<NonNullable<DshContext['agentPresets']>>(this.ctx, 'agentPresets');
   }
 
   private getDefaultModel() {
-    return this.ctx.get?.<NonNullable<DshContext['agentDefaultModel']>>('agentDefaultModel') ?? this.ctx.agentDefaultModel;
+    return getOptionalService<NonNullable<DshContext['agentDefaultModel']>>(this.ctx, 'agentDefaultModel');
   }
 
   private getAttachments() {
-    return this.ctx.get?.<NonNullable<DshContext['attachments']>>('attachments') ?? this.ctx.attachments;
+    return getOptionalService<NonNullable<DshContext['attachments']>>(this.ctx, 'attachments');
   }
 
   private resolveWorkspacePath(binding?: ChatBinding, channelCfg?: BaseChannelConfig): string {

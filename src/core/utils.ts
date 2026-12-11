@@ -380,3 +380,19 @@ export function stripMentions(text: string): string {
     .replace(/@_user_\d+/g, '')
     .trim();
 }
+
+/**
+ * Cordis v4 safe optional-service reader:
+ * When `ctx.get` exists (real Cordis context), NEVER fall back to `ctx[name]`,
+ * because Cordis v4 throws `cannot get property "<name>" without inject` on direct access.
+ */
+export function getOptionalService<T>(ctx: { get?: <U = unknown>(name: string) => U | undefined }, name: string): T | undefined {
+  if (typeof ctx.get === 'function') {
+    return ctx.get<T>(name);
+  }
+  try {
+    return (ctx as Record<string, unknown>)[name] as T | undefined;
+  } catch {
+    return undefined;
+  }
+}

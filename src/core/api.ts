@@ -3,7 +3,7 @@ import { PLATFORM_DESCRIPTORS } from '../shared/defaults.js';
 import { PLATFORMS, type DshContext, type ImBotConfig, type PlatformId } from '../shared/types.js';
 import type { ApprovalBridge } from './approval.js';
 import type { ImBotStore } from './store.js';
-import { readHttpBody, safeStringEqual } from './utils.js';
+import { getOptionalService, readHttpBody, safeStringEqual } from './utils.js';
 
 export interface ApiChannelController {
   getStatuses(): Record<PlatformId, import('../shared/types.js').ChannelStatusSnapshot>;
@@ -49,7 +49,7 @@ export function registerImBotHttpRoutes(params: {
 }): () => void {
   const { ctx, store, approvals, controller, ensureReady } = params;
   const prefix = params.prefix.replace(/\/+$/, '') || '/api/imbot';
-  const httpServer = ctx.httpServer ?? ctx.get?.<NonNullable<DshContext['httpServer']>>('httpServer');
+  const httpServer = getOptionalService<NonNullable<DshContext['httpServer']>>(ctx, 'httpServer');
 
   if (!httpServer) {
     ctx.logger.warn('[dsh-imbot] ctx.httpServer unavailable; Web UI API and Webhook routes disabled.');
@@ -111,9 +111,9 @@ export function registerImBotHttpRoutes(params: {
         try {
           // GET /api/imbot/state
           if (method === 'GET' && subPath === '/state') {
-            const agentPresetsSvc = ctx.get?.<NonNullable<DshContext['agentPresets']>>('agentPresets') ?? ctx.agentPresets;
-            const workspaceSvc = ctx.get?.<NonNullable<DshContext['workspace']>>('workspace') ?? ctx.workspace;
-            const defaultModelSvc = ctx.get?.<NonNullable<DshContext['agentDefaultModel']>>('agentDefaultModel') ?? ctx.agentDefaultModel;
+            const agentPresetsSvc = getOptionalService<NonNullable<DshContext['agentPresets']>>(ctx, 'agentPresets');
+            const workspaceSvc = getOptionalService<NonNullable<DshContext['workspace']>>(ctx, 'workspace');
+            const defaultModelSvc = getOptionalService<NonNullable<DshContext['agentDefaultModel']>>(ctx, 'agentDefaultModel');
             const presets = (await agentPresetsSvc?.list().catch(() => [])) ?? [];
             const workspaces = workspaceSvc?.list() ?? [];
             const defaultModel = defaultModelSvc?.currentSelection();

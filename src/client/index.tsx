@@ -249,7 +249,30 @@ async function callHost<T>(
 ): Promise<T> {
   const errors: string[] = [];
 
-  // 1. Official DSH Connection RPC
+  // 1. Primary: DSH Connection Fetch route (/api/imbot.rpc) — verified live on DSH 0.2.2+ Desktop & Web
+  try {
+    const res = await fetch('/api/imbot.rpc', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ endpoint, payload }),
+    });
+    if (res.status !== 404 && res.status !== 405) {
+      const json = (await res.json()) as { ok?: boolean; value?: T; error?: { message?: string } };
+      if (!res.ok || !json.ok) {
+        throw new Error(json.error?.message || `HTTP ${res.status}`);
+      }
+      return json.value as T;
+    }
+    errors.push(`fetch(/api/imbot.rpc): HTTP ${res.status}`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!msg.includes('HTTP 404') && !msg.includes('HTTP 405')) {
+      throw err;
+    }
+    errors.push(`fetch(/api/imbot.rpc): ${msg}`);
+  }
+
+  // 2. Fallback: Official DSH Connection RPC (/imbot)
   if (connection?.rpc?.call) {
     try {
       const res = await connection.rpc.call('/imbot', endpoint, payload);
@@ -258,33 +281,14 @@ async function callHost<T>(
       throw new Error(errMsg);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      // If the host returned a business error (not 404/transport), propagate immediately
-      if (!msg.includes('HTTP 404') && !msg.includes('transport failure')) {
+      if (!msg.includes('HTTP 404') && !msg.includes('HTTP 405') && !msg.includes('transport failure')) {
         throw err;
       }
       errors.push(`rpc(/imbot/${endpoint}): ${msg}`);
     }
   }
 
-  // 2. DSH Connection Fetch route (/api/imbot.rpc)
-  try {
-    const res = await fetch('/api/imbot.rpc', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ endpoint, payload }),
-    });
-    if (res.status !== 404) {
-      const json = (await res.json()) as { ok?: boolean; value?: T; error?: { message?: string } };
-      if (!res.ok || !json.ok) throw new Error(json.error?.message || `HTTP ${res.status}`);
-      return json.value as T;
-    }
-    errors.push('fetch(/api/imbot.rpc): HTTP 404');
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (!msg.includes('HTTP 404')) errors.push(`fetch(/api/imbot.rpc): ${msg}`);
-  }
-
-  // 3. Direct httpServer REST fallback (/api/imbot/*)
+  // 3. Fallback: Direct httpServer REST (/api/imbot/*)
   const res = await fetch(`${API_BASE}${restFallback.path}`, {
     method: restFallback.method ?? 'GET',
     headers: { 'content-type': 'application/json' },
@@ -1193,7 +1197,7 @@ export const inject = ['slots', 'locale', 'connection'];
 export function apply(ctx: any): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-imbot: dictionaries');
   const t = ctx.locale.bind(NS);
-  const connection = ctx.get?.('connection') ?? ctx.connection;
+  const connection = typeof ctx.get === 'function' ? ctx.get('connection') : ctx.connection;
 
   ctx.slots.inject('settings.section', () =>
     ctx.slots.register(

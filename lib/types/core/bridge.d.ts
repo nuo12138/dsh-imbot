@@ -38,6 +38,7 @@ export declare class DshImBridge implements CommandHost {
     private onAssistantStreamFrame;
     private onAgentError;
     private onSessionEvent;
+    private formatToolProgress;
     private renderDeliveryContent;
     private scheduleStreamFlush;
     private enqueueStreamFlush;

@@ -416,7 +416,7 @@ export class DshImBridge implements CommandHost {
 
       case 'tool/call': {
         if (delivery.showToolCalls && data.name) {
-          delivery.toolNotes.push(`🔧 调用工具 \`${data.name}\``);
+          delivery.toolNotes.push(data.name);
           this.scheduleStreamFlush(delivery);
         }
         break;
@@ -426,10 +426,15 @@ export class DshImBridge implements CommandHost {
         const blocks = data.message?.content ?? [];
         // In DSH 0.2.2+, tool calls are `tool-call` blocks inside `assistant/message`
         if (delivery.showToolCalls) {
+          let added = false;
           for (const b of blocks) {
             if (b.type === 'tool-call' && typeof b.name === 'string') {
-              delivery.toolNotes.push(`🔧 调用工具 \`${b.name}\``);
+              delivery.toolNotes.push(b.name);
+              added = true;
             }
+          }
+          if (added) {
+            this.scheduleStreamFlush(delivery);
           }
         }
         // Fallback when live streaming deltas were not received for this step
@@ -491,19 +496,33 @@ export class DshImBridge implements CommandHost {
     }
   }
 
+  private formatToolProgress(toolNames: string[]): string {
+    const counts = new Map<string, number>();
+    for (const name of toolNames) {
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+    const items = [...counts.entries()].map(([name, n]) => (n > 1 ? `\`${name}\` ×${n}` : `\`${name}\``));
+    return `⏳ 正在执行工具：${items.join('、')}`;
+  }
+
   private renderDeliveryContent(delivery: ActiveTurnDelivery, isFinal: boolean): string {
+    // Final reply: keep clean answer text only (clear temporary thinking & tool progress lines)
+    if (isFinal) {
+      return delivery.textBuffer.trim();
+    }
+
     const parts: string[] = [];
     if (delivery.showReasoning && delivery.reasoningBuffer.trim()) {
       const r = delivery.reasoningBuffer.trim();
-      const preview = isFinal && r.length > 800 ? r.slice(0, 800) + '…' : r.slice(-800);
-      parts.push(`> 💭 思考过程：\n> ${preview.replaceAll('\n', '\n> ')}`);
+      const preview = r.length > 500 ? '…' + r.slice(-500) : r;
+      parts.push(`> 💭 思考中：\n> ${preview.replaceAll('\n', '\n> ')}`);
     }
     if (delivery.showToolCalls && delivery.toolNotes.length > 0) {
-      parts.push(delivery.toolNotes.slice(-6).join('\n'));
+      parts.push(this.formatToolProgress(delivery.toolNotes));
     }
     if (delivery.textBuffer.trim()) {
       parts.push(delivery.textBuffer.trim());
-    } else if (!isFinal) {
+    } else if (parts.length === 0) {
       parts.push('⏳ 正在思考处理中…');
     }
     return parts.join('\n\n');

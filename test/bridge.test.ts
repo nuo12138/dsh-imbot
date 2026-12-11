@@ -225,8 +225,8 @@ test('DshImBridge: slash commands, streaming delivery, access policy, and remote
     // Wait briefly for flushChain promise to settle
     await new Promise((r) => setTimeout(r, 80));
     const finalMsg = sent[sent.length - 1];
-    assert.match(finalMsg.message.text, /好的，已经完成。/);
-    assert.match(finalMsg.message.text, /bash/);
+    assert.equal(finalMsg.message.text, '好的，已经完成。');
+    assert.ok(!finalMsg.message.text.includes('bash'), 'Final reply must clear temporary tool progress lines');
 
     // 4. Remote Tool Approval via IM button callback
     const agent = ctx.agents!.get(sessionId)!;
@@ -359,6 +359,13 @@ test('DSH 0.2.2-rc.5 event flow: agent/assistant-stream + assistant/message tool
         },
       },
     });
+    // Wait for throttled stream flush (min 400ms) to capture temporary tool progress before turn/end
+    await new Promise((r) => setTimeout(r, 460));
+    assert.ok(
+      sent.some((s) => s.text.includes('read_file') && s.text.includes('正在执行工具')),
+      'Intermediate streaming update should display temporary tool progress',
+    );
+
     emitSessionEvent(sid, {
       type: 'turn/end',
       seq: 11,
@@ -368,8 +375,8 @@ test('DSH 0.2.2-rc.5 event flow: agent/assistant-stream + assistant/message tool
 
     await new Promise((r) => setTimeout(r, 80));
     const last = sent[sent.length - 1];
-    assert.match(last.text, /你好！我是 DeepSeek Harness。/);
-    assert.match(last.text, /read_file/);
+    assert.equal(last.text, '你好！我是 DeepSeek Harness。');
+    assert.ok(!last.text.includes('read_file'), 'Final reply should clear tool progress and keep clean answer only');
     assert.ok(bridge.getLogs().length >= 3);
 
     await bridge.dispose();

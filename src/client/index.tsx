@@ -1038,7 +1038,7 @@ function ImBotSettingsSection(props: { connection?: ClientConnectionLike; fullPa
                     checked={Boolean(draftChannel.showToolCalls)}
                     onChange={(e) => updateField('showToolCalls', e.target.checked)}
                   />{' '}
-                  显示工具调用
+                  执行中临时显示工具进度
                 </label>
                 <label>
                   <input
@@ -1046,7 +1046,7 @@ function ImBotSettingsSection(props: { connection?: ClientConnectionLike; fullPa
                     checked={Boolean(draftChannel.showReasoning)}
                     onChange={(e) => updateField('showReasoning', e.target.checked)}
                   />{' '}
-                  显示思考过程
+                  思考中临时显示思考过程
                 </label>
               </div>
             </div>

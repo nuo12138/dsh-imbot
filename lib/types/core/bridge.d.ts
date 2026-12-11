@@ -1,4 +1,4 @@
-import type { ApprovalCallbackEvent, DshContext, InboundMessage, MediaKind, OutboundMessage, PlatformId, SentMessageHandle } from '../shared/types.js';
+import type { ApprovalCallbackEvent, DshContext, ImBotLogEntry, InboundMessage, MediaKind, OutboundMessage, PlatformId, SentMessageHandle } from '../shared/types.js';
 import { ApprovalBridge } from './approval.js';
 import { type CommandHost } from './commands.js';
 import type { ImBotStore } from './store.js';
@@ -16,11 +16,17 @@ export declare class DshImBridge implements CommandHost {
     private readonly port;
     readonly approvals: ApprovalBridge;
     private readonly ownedHandles;
+    private readonly agentListenerDisposers;
     private readonly activeDeliveries;
     private readonly seenMessageIds;
     private readonly disposers;
+    private readonly logs;
     constructor(ctx: DshContext, store: ImBotStore, port: OutboundAdapterPort);
+    recordLog(level: 'info' | 'warn' | 'error', scope: string, message: string): void;
+    getLogs(): ImBotLogEntry[];
     install(): void;
+    private attachAgentListeners;
+    private detachAgentListeners;
     dispose(): Promise<void>;
     /** Deduplicate redelivered IM webhook/socket events using a bounded sliding window. */
     private isDuplicate;
@@ -28,6 +34,9 @@ export declare class DshImBridge implements CommandHost {
     handleApprovalCallback(event: ApprovalCallbackEvent): Promise<string>;
     private deliverApprovalPrompt;
     private createDelivery;
+    /** Handle DSH 0.2.2+ live streaming deltas emitted on `agent/assistant-stream`. */
+    private onAssistantStreamFrame;
+    private onAgentError;
     private onSessionEvent;
     private renderDeliveryContent;
     private scheduleStreamFlush;

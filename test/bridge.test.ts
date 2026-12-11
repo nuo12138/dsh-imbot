@@ -119,7 +119,7 @@ function createMockDshContext(workspacePath: string) {
     emit('session/event', ag.session, ev);
   };
 
-  return { ctx, sentPrompts, emitSessionEvent, runApprovalWaterfall };
+    return { ctx, sentPrompts, emitSessionEvent, runApprovalWaterfall, emit };
 }
 
 test('DshImBridge: slash commands, streaming delivery, access policy, and remote tool approvals', async () => {
@@ -279,6 +279,98 @@ test('DshImBridge: slash commands, streaming delivery, access policy, and remote
       timestamp: Date.now(),
     });
     assert.equal(store.getBinding('telegram', 'c1'), undefined);
+
+    await bridge.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('DSH 0.2.2-rc.5 event flow: agent/assistant-stream + assistant/message tool-call + turn/end + logs', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-imbot-022-'));
+  try {
+    const store = new ImBotStore(join(dir, 'store'));
+    await store.load();
+    await store.updateChannelConfig('telegram', {
+      enabled: true,
+      botToken: 'dummy',
+      streaming: true,
+      streamIntervalMs: 30,
+    });
+
+    const sent: Array<{ text: string; edited?: boolean }> = [];
+    const port: OutboundAdapterPort = {
+      async sendMessage(_p, message) {
+        sent.push({ text: message.text });
+        return { messageId: 'm-1' };
+      },
+      async editMessage(_p, _h, message) {
+        sent.push({ text: message.text, edited: true });
+      },
+    };
+
+    const { ctx, sentPrompts, emitSessionEvent, emit } = createMockDshContext(dir);
+    const bridge = new DshImBridge(ctx, store, port);
+    bridge.install();
+
+    await bridge.handleInboundMessage({
+      platform: 'telegram',
+      messageId: 'tg-022-1',
+      chatId: 'c22',
+      chatType: 'dm',
+      senderId: 'u22',
+      text: '你好 DeepSeek',
+      timestamp: Date.now(),
+    });
+    assert.equal(sentPrompts.length, 1);
+    assert.deepEqual(sentPrompts[0].message.source, { kind: 'user' });
+    const sid = sentPrompts[0].sessionId;
+
+    // Emit DSH 0.2.2-rc.5 live streaming frames via `agent/assistant-stream`
+    emit('agent/assistant-stream', {
+      frame: {
+        type: 'chunk',
+        attemptId: `${sid}:1`,
+        revision: 1,
+        chunk: { type: 'text-delta', text: '你好！' },
+      },
+    });
+    emit('agent/assistant-stream', {
+      frame: {
+        type: 'chunk',
+        attemptId: `${sid}:1`,
+        revision: 2,
+        chunk: { type: 'text-delta', text: '我是 DeepSeek Harness。' },
+      },
+    });
+    emitSessionEvent(sid, {
+      type: 'assistant/message',
+      seq: 10,
+      time: Date.now(),
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          role: 'assistant',
+          content: [
+            { type: 'text', text: '你好！我是 DeepSeek Harness。' },
+            { type: 'tool-call', name: 'read_file', arguments: '{}' },
+          ],
+        },
+      },
+    });
+    emitSessionEvent(sid, {
+      type: 'turn/end',
+      seq: 11,
+      time: Date.now(),
+      data: { turn: 1, reason: { kind: 'completed' } },
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    const last = sent[sent.length - 1];
+    assert.match(last.text, /你好！我是 DeepSeek Harness。/);
+    assert.match(last.text, /read_file/);
+    assert.ok(bridge.getLogs().length >= 3);
 
     await bridge.dispose();
   } finally {

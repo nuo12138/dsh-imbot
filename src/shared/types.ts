@@ -236,6 +236,13 @@ export interface ChatBinding {
   updatedAt: number;
 }
 
+export interface ImBotLogEntry {
+  time: number;
+  level: 'info' | 'warn' | 'error';
+  scope: string;
+  message: string;
+}
+
 export interface PendingApprovalSummary {
   id: string;
   platform: PlatformId;

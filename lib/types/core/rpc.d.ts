@@ -23,6 +23,7 @@ export declare function dispatchImBotRpc(params: {
     store: ImBotStore;
     approvals: ApprovalBridge;
     controller: ApiChannelController;
+    getLogs?: () => import('../shared/types.js').ImBotLogEntry[];
     ensureReady: () => Promise<void>;
     endpoint: string;
     payload: unknown;

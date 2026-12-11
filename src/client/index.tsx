@@ -33,6 +33,7 @@ interface ApiStatePayload {
   workspaces: Array<{ id: string; path: string; title?: string }>;
   presets: Array<{ id: string; name?: string }>;
   defaultModel?: { provider: string; model: string };
+  logs?: Array<{ time: number; level: 'info' | 'warn' | 'error'; scope: string; message: string }>;
 }
 
 const PANEL_ID = 'imbot';
@@ -370,7 +371,7 @@ function ImBotPanelIcon({ size = 16 }: { size?: number }) {
 function ImBotSettingsSection(props: { connection?: ClientConnectionLike; fullPage?: boolean }) {
   const connection = props.connection;
   const fullPage = Boolean(props.fullPage);
-  const [tab, setTab] = useState<'channels' | 'global' | 'sessions'>('channels');
+  const [tab, setTab] = useState<'channels' | 'global' | 'sessions' | 'logs'>('channels');
   const [selectedPlatform, setSelectedPlatform] = useState<PlatformId>('wechat');
   const [state, setState] = useState<ApiStatePayload | null>(null);
   const [draftChannel, setDraftChannel] = useState<Record<string, any> | null>(null);
@@ -807,6 +808,9 @@ function ImBotSettingsSection(props: { connection?: ClientConnectionLike; fullPa
           <button className={`imbot-tab ${tab === 'sessions' ? 'active' : ''}`} onClick={() => setTab('sessions')}>
             会话与审批 ({state.bindings.length} / {state.approvals.length})
           </button>
+          <button className={`imbot-tab ${tab === 'logs' ? 'active' : ''}`} onClick={() => setTab('logs')}>
+            运行日志 ({state.logs?.length ?? 0})
+          </button>
         </div>
       </div>
 
@@ -1237,6 +1241,37 @@ function ImBotSettingsSection(props: { connection?: ClientConnectionLike; fullPa
               ))
             )}
           </div>
+        </div>
+      )}
+
+      {tab === 'logs' && (
+        <div className="imbot-card">
+          <strong>最近运行日志（每 3 秒自动刷新）</strong>
+          {!state.logs || state.logs.length === 0 ? (
+            <div style={{ opacity: 0.65 }}>暂无日志，向机器人发送一条消息后此处会实时显示收发与 DSH 会话事件。</div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 480, overflowY: 'auto', fontFamily: 'monospace', fontSize: 12 }}>
+              {state.logs.map((entry, idx) => (
+                <div
+                  key={`${entry.time}-${idx}`}
+                  style={{
+                    padding: '6px 8px',
+                    borderRadius: 6,
+                    background:
+                      entry.level === 'error'
+                        ? 'rgba(239,68,68,0.12)'
+                        : entry.level === 'warn'
+                          ? 'rgba(245,158,11,0.12)'
+                          : 'rgba(128,128,128,0.08)',
+                    color: entry.level === 'error' ? '#ef4444' : 'inherit',
+                    wordBreak: 'break-all',
+                  }}
+                >
+                  [{new Date(entry.time).toLocaleTimeString()}] [{entry.scope}] {entry.message}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </div>

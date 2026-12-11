@@ -84,8 +84,10 @@ export class TelegramAdapter extends BaseChannelAdapter<TelegramChannelConfig> {
       return;
     }
 
-    // Clear any stale webhook before starting long polling to avoid 409 conflicts
-    await this.callApi(config, 'deleteWebhook', { drop_pending_updates: false }, signal).catch(() => {});
+    // Clear any stale webhook before starting long polling to avoid 409 conflicts (bounded 5s timeout)
+    await this.callApi(config, 'deleteWebhook', { drop_pending_updates: false }, AbortSignal.timeout(5000)).catch(
+      () => {},
+    );
     this.setState('connected');
     void this.runPollingLoop(config, signal);
   }
@@ -370,7 +372,18 @@ export class TelegramAdapter extends BaseChannelAdapter<TelegramChannelConfig> {
         ...(message.replyToMessageId ? { reply_to_message_id: Number(message.replyToMessageId) } : {}),
         ...(markup ? { reply_markup: markup } : {}),
       };
-      const sent = await this.callApi<{ message_id: number }>(cfg, 'sendMessage', payload);
+      let sent: { message_id: number };
+      try {
+        sent = await this.callApi<{ message_id: number }>(cfg, 'sendMessage', payload);
+      } catch (err) {
+        // Retry without reply_to_message_id if original message was deleted/unreplyable
+        if (payload.reply_to_message_id) {
+          delete payload.reply_to_message_id;
+          sent = await this.callApi<{ message_id: number }>(cfg, 'sendMessage', payload);
+        } else {
+          throw err;
+        }
+      }
       lastMsgId = String(sent.message_id);
     }
 

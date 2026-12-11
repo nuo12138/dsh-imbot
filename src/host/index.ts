@@ -92,6 +92,7 @@ export class ImBotRuntime {
       store: this.store,
       approvals: this.bridge.approvals,
       controller: this.registry,
+      getLogs: () => this.bridge.getLogs(),
       ensureReady: () => this.ensureLoaded(),
       endpoint,
       payload,

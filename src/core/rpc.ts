@@ -37,11 +37,12 @@ export async function dispatchImBotRpc(params: {
   store: ImBotStore;
   approvals: ApprovalBridge;
   controller: ApiChannelController;
+  getLogs?: () => import('../shared/types.js').ImBotLogEntry[];
   ensureReady: () => Promise<void>;
   endpoint: string;
   payload: unknown;
 }): Promise<ImBotRpcResult> {
-  const { ctx, store, approvals, controller, ensureReady, endpoint } = params;
+  const { ctx, store, approvals, controller, getLogs, ensureReady, endpoint } = params;
   const body = (params.payload && typeof params.payload === 'object' ? params.payload : {}) as Record<string, any>;
 
   try {
@@ -64,6 +65,7 @@ export async function dispatchImBotRpc(params: {
           workspaces,
           presets,
           defaultModel,
+          logs: getLogs?.() ?? [],
         });
       }
 

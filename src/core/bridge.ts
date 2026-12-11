@@ -13,6 +13,7 @@ import type {
   DshSession,
   DshSessionEvent,
   DshUserMessage,
+  ImBotLogEntry,
   InboundMessage,
   MediaAttachment,
   MediaKind,
@@ -47,6 +48,7 @@ interface ActiveTurnDelivery {
   stepReceivedDelta: boolean;
   reasoningBuffer: string;
   toolNotes: string[];
+  seenSeqs: Set<number>;
   handle?: SentMessageHandle;
   lastFlushAt: number;
   flushTimer?: ReturnType<typeof setTimeout>;
@@ -60,9 +62,11 @@ interface ActiveTurnDelivery {
 export class DshImBridge implements CommandHost {
   readonly approvals: ApprovalBridge;
   private readonly ownedHandles = new Map<string, DshAgentHandle>();
+  private readonly agentListenerDisposers = new Map<string, Array<() => void>>();
   private readonly activeDeliveries = new Map<string, ActiveTurnDelivery>();
   private readonly seenMessageIds = new Map<string, number>();
   private readonly disposers: Array<() => void> = [];
+  private readonly logs: ImBotLogEntry[] = [];
 
   constructor(
     private readonly ctx: DshContext,
@@ -79,6 +83,20 @@ export class DshImBridge implements CommandHost {
     });
   }
 
+  recordLog(level: 'info' | 'warn' | 'error', scope: string, message: string): void {
+    this.logs.push({ time: Date.now(), level, scope, message });
+    if (this.logs.length > 120) {
+      this.logs.splice(0, this.logs.length - 120);
+    }
+    if (level === 'error') this.ctx.logger.error(`[dsh-imbot:${scope}] ${message}`);
+    else if (level === 'warn') this.ctx.logger.warn(`[dsh-imbot:${scope}] ${message}`);
+    else this.ctx.logger.info(`[dsh-imbot:${scope}] ${message}`);
+  }
+
+  getLogs(): ImBotLogEntry[] {
+    return [...this.logs].reverse();
+  }
+
   install(): void {
     this.disposers.push(this.approvals.install());
     this.disposers.push(
@@ -86,6 +104,58 @@ export class DshImBridge implements CommandHost {
         this.onSessionEvent(session, event);
       }),
     );
+    this.disposers.push(
+      this.ctx.on('agent/assistant-stream', (payload: { frame?: any }) => {
+        this.onAssistantStreamFrame(undefined, payload?.frame);
+      }),
+    );
+    this.disposers.push(
+      this.ctx.on('agent/error', (payload: { agent?: DshAgent; error?: unknown }) => {
+        const sid = payload?.agent?.id ?? payload?.agent?.session?.id;
+        if (sid) this.onAgentError(sid, payload?.error);
+      }),
+    );
+  }
+
+  private attachAgentListeners(agent: DshAgent): void {
+    if (this.agentListenerDisposers.has(agent.id)) return;
+    const agentCtx = agent.ctx;
+    if (!agentCtx || typeof agentCtx.on !== 'function' || agentCtx === this.ctx) return;
+
+    const list: Array<() => void> = [];
+    try {
+      list.push(
+        agentCtx.on('session/event', (session: DshSession, event: DshSessionEvent) => {
+          this.onSessionEvent(session, event);
+        }),
+      );
+      list.push(
+        agentCtx.on('agent/assistant-stream', (payload: { frame?: any }) => {
+          this.onAssistantStreamFrame(agent.id, payload?.frame);
+        }),
+      );
+      list.push(
+        agentCtx.on('agent/error', (payload: { error?: unknown }) => {
+          this.onAgentError(agent.id, payload?.error);
+        }),
+      );
+    } catch {
+      // ignore if agentCtx rejects registration
+    }
+    this.agentListenerDisposers.set(agent.id, list);
+  }
+
+  private detachAgentListeners(sessionId: string): void {
+    const list = this.agentListenerDisposers.get(sessionId);
+    if (!list) return;
+    this.agentListenerDisposers.delete(sessionId);
+    for (const d of list) {
+      try {
+        d();
+      } catch {
+        // ignore
+      }
+    }
   }
 
   async dispose(): Promise<void> {
@@ -96,6 +166,9 @@ export class DshImBridge implements CommandHost {
       } catch {
         // ignore cleanup error
       }
+    }
+    for (const sid of [...this.agentListenerDisposers.keys()]) {
+      this.detachAgentListeners(sid);
     }
     for (const delivery of this.activeDeliveries.values()) {
       if (delivery.flushTimer) clearTimeout(delivery.flushTimer);
@@ -134,11 +207,15 @@ export class DshImBridge implements CommandHost {
 
     const access = evaluateAccess(msg, channelCfg);
     if (!access.allowed) {
-      this.ctx.logger.debug?.(
-        `[dsh-imbot] Dropped ${msg.platform} msg from ${msg.senderId} in ${msg.chatId}: ${access.reason}`,
-      );
+      this.recordLog('warn', msg.platform, `已拦截消息 chat=${msg.chatId} sender=${msg.senderId}: ${access.reason}`);
       return;
     }
+
+    this.recordLog(
+      'info',
+      msg.platform,
+      `收到消息 chat=${msg.chatId} sender=${msg.senderId} len=${text.length} attachments=${msg.attachments?.length ?? 0}`,
+    );
 
     this.approvals.rememberChatMeta(msg.platform, msg.chatId, msg.meta);
 
@@ -155,12 +232,14 @@ export class DshImBridge implements CommandHost {
     try {
       void this.port.sendTyping?.(msg.platform, msg.chatId, msg.meta).catch(() => {});
       const { agent, binding } = await this.ensureAgentForChat(msg, channelCfg);
+      this.attachAgentListeners(agent);
 
       // Prepare live delivery tracker for this session
       const delivery = this.createDelivery(msg, channelCfg);
       this.activeDeliveries.set(binding.sessionId, delivery);
 
       const userMessage = await this.buildUserMessage(msg);
+      this.recordLog('info', msg.platform, `派发至 DSH session=${binding.sessionId} status=${agent.status}`);
       if (agent.status === 'running') {
         agent.steer(userMessage);
       } else {
@@ -168,14 +247,16 @@ export class DshImBridge implements CommandHost {
       }
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
-      this.ctx.logger.error(`[dsh-imbot] Failed to dispatch message for ${msg.platform}:${msg.chatId}:`, err);
+      this.recordLog('error', msg.platform, `派发 DSH 会话失败: ${errMsg}`);
       await this.sendChunked(
         msg.platform,
         msg.chatId,
         `⚠️ DeepSeek Harness 处理失败：${errMsg}`,
         msg.messageId,
         msg.meta,
-      ).catch(() => {});
+      ).catch((sendErr) => {
+        this.recordLog('error', msg.platform, `错误提示回传失败: ${String(sendErr)}`);
+      });
     }
   }
 
@@ -237,15 +318,73 @@ export class DshImBridge implements CommandHost {
       stepReceivedDelta: false,
       reasoningBuffer: '',
       toolNotes: [],
+      seenSeqs: new Set<number>(),
       lastFlushAt: 0,
       flushChain: Promise.resolve(),
       finished: false,
     };
   }
 
+  /** Handle DSH 0.2.2+ live streaming deltas emitted on `agent/assistant-stream`. */
+  private onAssistantStreamFrame(scopedSessionId: string | undefined, frame: any): void {
+    if (!frame || frame.type !== 'chunk' || !frame.chunk) return;
+    let sessionId = scopedSessionId;
+    if (!sessionId && typeof frame.attemptId === 'string') {
+      const colon = frame.attemptId.lastIndexOf(':');
+      sessionId = colon > 0 ? frame.attemptId.slice(0, colon) : frame.attemptId;
+    }
+    if (!sessionId) return;
+
+    const delivery = this.activeDeliveries.get(sessionId);
+    if (!delivery || delivery.finished) return;
+
+    // Deduplicate when both root ctx and agent.ctx listeners fire for the same frame
+    const frameKey = typeof frame.revision === 'number' ? -1_000_000 - frame.revision : undefined;
+    if (frameKey !== undefined) {
+      if (delivery.seenSeqs.has(frameKey)) return;
+      delivery.seenSeqs.add(frameKey);
+    }
+
+    const chunk = frame.chunk;
+    if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
+      delivery.stepReceivedDelta = true;
+      delivery.textBuffer += chunk.text;
+      this.scheduleStreamFlush(delivery);
+    } else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
+      delivery.reasoningBuffer += chunk.text;
+      if (delivery.showReasoning) {
+        this.scheduleStreamFlush(delivery);
+      }
+    }
+  }
+
+  private onAgentError(sessionId: string, error: unknown): void {
+    const delivery = this.activeDeliveries.get(sessionId);
+    if (!delivery || delivery.finished) return;
+    const msg = error instanceof Error ? error.message : String(error ?? '未知错误');
+    this.recordLog('error', delivery.platform, `DSH agent/error (${sessionId}): ${msg}`);
+    delivery.finished = true;
+    if (delivery.flushTimer) {
+      clearTimeout(delivery.flushTimer);
+      delivery.flushTimer = undefined;
+    }
+    this.activeDeliveries.delete(sessionId);
+    delivery.flushChain = delivery.flushChain
+      .then(() => this.finalizeDelivery(delivery, `⚠️ DeepSeek Harness 执行异常：${msg}`))
+      .catch((err) => {
+        this.recordLog('error', delivery.platform, `发送异常提示失败: ${String(err)}`);
+      });
+  }
+
   private onSessionEvent(session: DshSession, event: DshSessionEvent): void {
     const delivery = this.activeDeliveries.get(session.id);
     if (!delivery || delivery.finished) return;
+
+    // Deduplicate when both root ctx and agent.ctx observe the same durable event seq
+    if (typeof event.seq === 'number') {
+      if (delivery.seenSeqs.has(event.seq)) return;
+      delivery.seenSeqs.add(event.seq);
+    }
 
     // `@deepseek-ai/dsh-session` stores event payloads inside `event.data`; fall back to `event` for flat test fixtures.
     const data = event.data ?? event;
@@ -284,9 +423,18 @@ export class DshImBridge implements CommandHost {
       }
 
       case 'assistant/message': {
-        // Fallback when adapter emits assembled assistant/message without text-delta chunks
-        if (!delivery.stepReceivedDelta && data.message?.content) {
-          const texts = data.message.content
+        const blocks = data.message?.content ?? [];
+        // In DSH 0.2.2+, tool calls are `tool-call` blocks inside `assistant/message`
+        if (delivery.showToolCalls) {
+          for (const b of blocks) {
+            if (b.type === 'tool-call' && typeof b.name === 'string') {
+              delivery.toolNotes.push(`🔧 调用工具 \`${b.name}\``);
+            }
+          }
+        }
+        // Fallback when live streaming deltas were not received for this step
+        if (!delivery.stepReceivedDelta) {
+          const texts = blocks
             .filter((b) => b.type === 'text' && typeof b.text === 'string')
             .map((b) => b.text as string)
             .filter(Boolean);
@@ -324,7 +472,17 @@ export class DshImBridge implements CommandHost {
         const finalText = this.renderDeliveryContent(delivery, true) + suffix;
         const output = finalText.trim() || (reason?.kind === 'completed' ? '✅ 已完成。' : suffix.trim() || '✅ 已结束。');
 
-        delivery.flushChain = delivery.flushChain.then(() => this.finalizeDelivery(delivery, output));
+        this.recordLog(
+          'info',
+          delivery.platform,
+          `回合结束 session=${session.id} reason=${reason?.kind ?? 'unknown'} replyLen=${output.length}`,
+        );
+
+        delivery.flushChain = delivery.flushChain
+          .then(() => this.finalizeDelivery(delivery, output))
+          .catch((err) => {
+            this.recordLog('error', delivery.platform, `回传最终消息失败: ${err instanceof Error ? err.message : String(err)}`);
+          });
         break;
       }
     }
@@ -542,9 +700,6 @@ export class DshImBridge implements CommandHost {
       content,
       source: {
         kind: 'user',
-        channel: msg.platform,
-        chatId: msg.chatId,
-        senderId: msg.senderId,
       },
     });
   }
@@ -617,9 +772,11 @@ export class DshImBridge implements CommandHost {
     const presetId = binding?.presetId || channelCfg.defaultPreset || this.store.getConfig().global.defaultPreset || undefined;
 
     const defaultSelection = this.getDefaultModel()?.currentSelection();
+    const provider = binding?.provider || defaultSelection?.provider;
+    const model = binding?.model || defaultSelection?.model;
     const agentOptions = {
-      provider: binding?.provider || defaultSelection?.provider,
-      model: binding?.model || defaultSelection?.model,
+      ...(provider ? { provider } : {}),
+      ...(model ? { model } : {}),
     };
 
     if (binding) {
@@ -692,6 +849,7 @@ export class DshImBridge implements CommandHost {
     if (existing) {
       const handle = this.ownedHandles.get(existing.sessionId);
       this.ownedHandles.delete(existing.sessionId);
+      this.detachAgentListeners(existing.sessionId);
       this.activeDeliveries.delete(existing.sessionId);
       if (handle) {
         await handle.dispose().catch(() => {});

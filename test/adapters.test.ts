@@ -140,6 +140,10 @@ test('WeChat iLink adapter: QR generation, getupdates long-polling, and context_
       meta: inbound[0].meta,
     });
     assert.equal(receivedOutbound.length, 1);
+    assert.equal(receivedOutbound[0].msg.from_user_id, '');
+    assert.equal(receivedOutbound[0].msg.message_type, 2);
+    assert.equal(receivedOutbound[0].msg.message_state, 2);
+    assert.ok(String(receivedOutbound[0].msg.client_id).startsWith('dsh-imbot-'));
     assert.equal(receivedOutbound[0].msg.context_token, 'CTX_TOKEN_XYZ');
     assert.equal(receivedOutbound[0].msg.item_list[0].text_item.text, '收到！');
 

@@ -479,7 +479,10 @@ export class DshImBridge implements CommandHost {
         );
 
         delivery.flushChain = delivery.flushChain
-          .then(() => this.finalizeDelivery(delivery, output))
+          .then(async () => {
+            await this.finalizeDelivery(delivery, output);
+            this.recordLog('info', delivery.platform, `回复已送达 chat=${delivery.chatId} len=${output.length}`);
+          })
           .catch((err) => {
             this.recordLog('error', delivery.platform, `回传最终消息失败: ${err instanceof Error ? err.message : String(err)}`);
           });

@@ -68,6 +68,7 @@ interface ILinkMessageItem {
 interface ILinkMessage {
   message_id?: string;
   msg_id?: string;
+  message_type?: number;
   from_user_id?: string;
   from_user_name?: string;
   to_user_id?: string;
@@ -460,6 +461,8 @@ export class WeChatAdapter extends BaseChannelAdapter<WeChatChannelConfig> {
   }
 
   private async handleIlinkMessage(cfg: WeChatChannelConfig, raw: ILinkMessage): Promise<void> {
+    // Ignore bot's own echoed messages (message_type === 2 is BOT)
+    if (raw.message_type === 2) return;
     const senderId = raw.from_user_id || '';
     if (!senderId) return;
     const chatId = raw.group_id || senderId;
@@ -565,22 +568,39 @@ export class WeChatAdapter extends BaseChannelAdapter<WeChatChannelConfig> {
     contextToken: string,
     item: Record<string, unknown>,
   ): Promise<void> {
+    const clientId = `dsh-imbot-${Date.now()}-${randomBytes(4).toString('hex')}`;
     const res = await fetch(`${this.ilinkBaseUrl(cfg)}/ilink/bot/sendmessage`, {
       method: 'POST',
       headers: this.ilinkHeaders(cfg.botToken),
       body: JSON.stringify({
         msg: {
+          from_user_id: '',
           to_user_id: toUserId,
+          client_id: clientId,
           message_type: 2,
           message_state: 2,
           item_list: [item],
           ...(contextToken ? { context_token: contextToken } : {}),
         },
-        base_info: { channel_version: '1.0.0' },
+        base_info: { channel_version: '1.0.3' },
       }),
     });
+    const rawBody = await res.text();
     if (!res.ok) {
-      throw new Error(`微信 iLink 发送失败 (${res.status}): ${await res.text()}`);
+      throw new Error(`微信 iLink 发送失败 (${res.status}): ${rawBody}`);
+    }
+    if (rawBody.trim()) {
+      try {
+        const data = JSON.parse(rawBody) as { ret?: number; errcode?: number; errmsg?: string };
+        const code = data.errcode ?? data.ret ?? 0;
+        if (code !== 0) {
+          throw new Error(`微信 iLink 发送业务失败 (${code}): ${data.errmsg || rawBody}`);
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith('微信 iLink 发送业务失败')) {
+          throw err;
+        }
+      }
     }
   }
 

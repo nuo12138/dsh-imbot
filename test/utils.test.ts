@@ -87,9 +87,11 @@ test('splitMessageChunks preserves content without data loss', () => {
   assert.equal(chunks.join('\n\n').replace(/\s+/g, ''), longText.replace(/\s+/g, ''));
 });
 
-test('stripMentions removes platform mention markup and QR generates PNG Data URL', async () => {
+test('stripMentions removes platform mention markup and QR generates SVG Data URL', async () => {
   assert.equal(stripMentions('<at user_id="ou_1">@Bot</at> 帮我检查日志'), '帮我检查日志');
   assert.equal(stripMentions('<@U12345> /status'), '/status');
   const dataUrl = await generateQrDataUrl('https://weixin.qq.com/x/demo');
-  assert.ok(dataUrl.startsWith('data:image/png;base64,'));
+  assert.ok(dataUrl.startsWith('data:image/svg+xml;base64,'));
+  const decoded = Buffer.from(dataUrl.slice('data:image/svg+xml;base64,'.length), 'base64').toString('utf8');
+  assert.ok(decoded.includes('<svg'));
 });

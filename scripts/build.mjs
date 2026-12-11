@@ -20,7 +20,6 @@ await build({
   sourcemap: true,
   external: [
     'ws',
-    'qrcode',
     '@whiskeysockets/baileys',
     '@deepseek-ai/*',
     'node:*',
@@ -84,7 +83,7 @@ try {
       platform: 'node',
       target: 'node20',
       sourcemap: true,
-      external: ['ws', 'qrcode', '@whiskeysockets/baileys', 'node:*'],
+      external: ['ws', '@whiskeysockets/baileys', 'node:*'],
     });
   }
 } catch {

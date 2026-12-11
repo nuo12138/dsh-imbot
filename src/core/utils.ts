@@ -1,6 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { createRequire } from 'node:module';
-import * as QRCodeNs from 'qrcode';
+import { create as createQrMatrix } from 'qrcode/lib/core/qrcode.js';
 
 /** Sleep with optional AbortSignal cancellation. */
 export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -58,31 +57,26 @@ export function splitMessageChunks(text: string, maxChars = 3500): string[] {
   return chunks;
 }
 
-/** Render a QR code string into a PNG Data URL (pure JS, resilient across ESM/CJS loaders). */
+/**
+ * Render a QR code string into a crisp SVG Data URL (`data:image/svg+xml;base64,...`).
+ * Uses only `qrcode/lib/core/qrcode.js` (pure JS math, zero fs/pngjs/CJS dynamic requires),
+ * bundled inline into `lib/index.js` so it works identically in every DSH runtime.
+ */
 export async function generateQrDataUrl(text: string): Promise<string> {
-  const ns = QRCodeNs as unknown as {
-    toDataURL?: (t: string, opts?: Record<string, unknown>) => Promise<string>;
-    default?: {
-      toDataURL?: (t: string, opts?: Record<string, unknown>) => Promise<string>;
-      default?: {
-        toDataURL?: (t: string, opts?: Record<string, unknown>) => Promise<string>;
-      };
-    };
-  };
-  let toDataURL = ns?.toDataURL ?? ns?.default?.toDataURL ?? ns?.default?.default?.toDataURL;
-  if (typeof toDataURL !== 'function') {
-    const req = createRequire(import.meta.url);
-    const cjs = req('qrcode') as typeof ns;
-    toDataURL = cjs?.toDataURL ?? cjs?.default?.toDataURL;
+  const qr = createQrMatrix(text, { errorCorrectionLevel: 'M' });
+  const size = qr.modules.size;
+  const margin = 2;
+  const dim = size + margin * 2;
+  let paths = '';
+  for (let r = 0; r < size; r++) {
+    for (let c = 0; c < size; c++) {
+      if (qr.modules.get(r, c)) {
+        paths += `M${c + margin},${r + margin}h1v1h-1z`;
+      }
+    }
   }
-  if (typeof toDataURL !== 'function') {
-    throw new Error('qrcode.toDataURL is unavailable');
-  }
-  return toDataURL(text, {
-    errorCorrectionLevel: 'M',
-    margin: 2,
-    width: 260,
-  });
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${dim} ${dim}" width="260" height="260" shape-rendering="crispEdges"><rect width="${dim}" height="${dim}" fill="#ffffff"/><path d="${paths}" fill="#000000"/></svg>`;
+  return `data:image/svg+xml;base64,${Buffer.from(svg, 'utf8').toString('base64')}`;
 }
 
 /** Read full HTTP request body up to maxBytes. */

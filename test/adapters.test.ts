@@ -125,7 +125,7 @@ test('WeChat iLink adapter: QR generation, getupdates long-polling, and context_
 
     const qr = await registry.startQrLogin('wechat');
     assert.equal(qr.status, 'waiting');
-    assert.ok(qr.qrDataUrl?.startsWith('data:image/png;base64,'));
+    assert.ok(qr.qrDataUrl?.startsWith('data:image/svg+xml;base64,'));
 
     await registry.startChannel('wechat');
     await new Promise((r) => setTimeout(r, 120));

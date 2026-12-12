@@ -169,6 +169,7 @@ export class ImBotRuntime {
       store: this.store,
       approvals: this.bridge.approvals,
       controller: this.registry,
+      getLogs: () => this.bridge.getLogs(),
       ensureReady: () => this.ensureLoaded(),
     });
   }
@@ -188,6 +189,7 @@ export class ImBotRuntime {
 export function apply(ctx: DshContext, config: PluginConfig = {}): void {
   const runtime = new ImBotRuntime(ctx, config);
   let connectionMounted = false;
+  let httpRoutesMounted = false;
 
   ctx.effect(() => {
     void runtime.ensureLoaded().catch((err) => {
@@ -199,9 +201,7 @@ export function apply(ctx: DshContext, config: PluginConfig = {}): void {
   }, 'dsh-imbot: runtime');
 
   if (typeof ctx.inject === 'function') {
-    // Web mode: `HostConnectionService.rpc.handle` accesses `owner.httpServer`,
-    // so inject both `connection` and `httpServer` together when running on Web.
-    ctx.inject(['connection', 'httpServer'], (webConnCtx) => {
+    const mountWebConnection = (webConnCtx: DshContext, label: string) => {
       if (connectionMounted) return;
       connectionMounted = true;
       webConnCtx.effect(() => {
@@ -210,28 +210,38 @@ export function apply(ctx: DshContext, config: PluginConfig = {}): void {
           connectionMounted = false;
           dispose();
         };
-      }, 'dsh-imbot: connection rpc (web)');
-    });
+      }, `dsh-imbot: connection rpc (${label})`);
+    };
 
-    // Desktop / non-webserver mode: mount on `connection` directly when `httpServer` is absent
-    ctx.inject(['connection'], (connCtx) => {
-      if (connectionMounted) return;
-      if (connCtx.get?.('httpServer') !== undefined) return;
-      connectionMounted = true;
-      connCtx.effect(() => {
-        const dispose = runtime.mountConnectionRpc(connCtx);
+    const mountWebHttpRoutes = (httpCtx: DshContext, label: string) => {
+      if (httpRoutesMounted) return;
+      httpRoutesMounted = true;
+      httpCtx.effect(() => {
+        const dispose = runtime.mountHttpRoutes(httpCtx);
         return () => {
-          connectionMounted = false;
+          httpRoutesMounted = false;
           dispose();
         };
-      }, 'dsh-imbot: connection rpc (desktop)');
+      }, `dsh-imbot: http routes (${label})`);
+    };
+
+    // Newer DSH Web mode: `connection.rpc.handle` reads `owner.webServer`
+    ctx.inject(['connection', 'webServer'], (webConnCtx) => mountWebConnection(webConnCtx, 'webServer'));
+
+    // DSH 0.2.2-rc.5 Web mode: `connection.rpc.handle` reads `owner.httpServer`
+    ctx.inject(['connection', 'httpServer'], (webConnCtx) => mountWebConnection(webConnCtx, 'httpServer'));
+
+    // Desktop / non-webserver mode: mount on `connection` directly when neither `webServer` nor `httpServer` is present
+    ctx.inject(['connection'], (connCtx) => {
+      if (connectionMounted) return;
+      if (connCtx.get?.('webServer') !== undefined || connCtx.get?.('httpServer') !== undefined) return;
+      mountWebConnection(connCtx, 'desktop');
     });
 
-    // Direct `httpServer` routes for external IM Webhooks (`/api/imbot/webhook/*`), OneBot Reverse WS, and REST fallback
-    ctx.inject(['httpServer'], (httpCtx) => {
-      httpCtx.effect(() => runtime.mountHttpRoutes(httpCtx), 'dsh-imbot: http routes');
-    });
-  } else if (getOptionalService(ctx, 'httpServer')) {
+    // Direct webServer/httpServer routes for IM Webhooks (`/api/imbot/webhook/*`), OneBot Reverse WS, `/api/imbot/logs`, and REST fallback
+    ctx.inject(['webServer'], (httpCtx) => mountWebHttpRoutes(httpCtx, 'webServer'));
+    ctx.inject(['httpServer'], (httpCtx) => mountWebHttpRoutes(httpCtx, 'httpServer'));
+  } else if (getOptionalService(ctx, 'webServer') || getOptionalService(ctx, 'httpServer')) {
     ctx.effect(() => runtime.mountHttpRoutes(ctx), 'dsh-imbot: http routes');
   }
 }

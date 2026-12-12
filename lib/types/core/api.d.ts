@@ -23,5 +23,6 @@ export declare function registerImBotHttpRoutes(params: {
     store: ImBotStore;
     approvals: ApprovalBridge;
     controller: ApiChannelController;
+    getLogs?: () => import('../shared/types.js').ImBotLogEntry[];
     ensureReady?: () => Promise<void>;
 }): () => void;

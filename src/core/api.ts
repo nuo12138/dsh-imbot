@@ -45,14 +45,17 @@ export function registerImBotHttpRoutes(params: {
   store: ImBotStore;
   approvals: ApprovalBridge;
   controller: ApiChannelController;
+  getLogs?: () => import('../shared/types.js').ImBotLogEntry[];
   ensureReady?: () => Promise<void>;
 }): () => void {
-  const { ctx, store, approvals, controller, ensureReady } = params;
+  const { ctx, store, approvals, controller, getLogs, ensureReady } = params;
   const prefix = params.prefix.replace(/\/+$/, '') || '/api/imbot';
-  const httpServer = getOptionalService<NonNullable<DshContext['httpServer']>>(ctx, 'httpServer');
+  const httpServer =
+    getOptionalService<NonNullable<DshContext['webServer']>>(ctx, 'webServer') ??
+    getOptionalService<NonNullable<DshContext['httpServer']>>(ctx, 'httpServer');
 
   if (!httpServer) {
-    ctx.logger.warn('[dsh-imbot] ctx.httpServer unavailable; Web UI API and Webhook routes disabled.');
+    ctx.logger.warn('[dsh-imbot] ctx.webServer / ctx.httpServer unavailable; Web UI API and Webhook routes disabled.');
     return () => {};
   }
 
@@ -128,8 +131,15 @@ export function registerImBotHttpRoutes(params: {
                 workspaces,
                 presets,
                 defaultModel,
+                logs: getLogs ? getLogs() : [],
               },
             });
+            return;
+          }
+
+          // GET /api/imbot/logs
+          if (method === 'GET' && subPath === '/logs') {
+            sendJson(res, 200, { ok: true, data: getLogs ? getLogs() : [] });
             return;
           }
 

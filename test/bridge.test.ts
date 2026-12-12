@@ -594,3 +594,99 @@ test('Proactive delivery: scheduled / Web UI turns on bound sessions auto-create
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('Cordis v4 webServer compatibility: injects webServer alongside connection so /imbot RPC and /api/imbot routes mount cleanly', async () => {
+  const { apply } = await import('../src/host/index.js');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-imbot-webserver-'));
+  try {
+    let rpcMounted = false;
+    let httpPrefixMounted = '';
+    const warnings: string[] = [];
+
+    const fakeWebServer = {
+      register(route: { path: string }) {
+        httpPrefixMounted = route.path;
+        return () => {};
+      },
+    };
+
+    const makeScopedCtx = (injected: Set<string>): DshContext => {
+      const base: any = {
+        logger: {
+          info() {},
+          warn(msg: string) {
+            warnings.push(String(msg));
+          },
+          error() {},
+          debug() {},
+        },
+        effect(fn: () => any) {
+          fn();
+          return () => {};
+        },
+        on() {
+          return () => {};
+        },
+        get(name: string) {
+          if (name === 'connection') return fakeConn;
+          if (name === 'webServer') return fakeWebServer;
+          return undefined;
+        },
+        inject(deps: string[], cb: (c: DshContext) => void) {
+          const allAvailable = deps.every((d) => d === 'connection' || d === 'webServer');
+          if (allAvailable) {
+            cb(makeScopedCtx(new Set([...injected, ...deps])));
+          }
+          return () => {};
+        },
+      };
+      const proxy: DshContext = new Proxy(base, {
+        get(target, prop, receiver) {
+          if (typeof prop === 'string' && (prop === 'webServer' || prop === 'httpServer' || prop === 'connection')) {
+            if (!injected.has(prop)) {
+              throw new Error(`cannot get property "${prop}" without inject`);
+            }
+            return base.get(prop);
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      return proxy;
+    };
+
+    // Simulate newer DSH HostConnectionService.rpc.handle accessing owner.webServer
+    let activeOwner: DshContext | null = null;
+    const fakeConn = {
+      rpc: {
+        handle(channel: string) {
+          // Newer DSH accesses owner.webServer synchronously during rpc.handle
+          const ws = (activeOwner as any)?.webServer;
+          assert.ok(ws, 'owner.webServer must be accessible without throwing');
+          if (channel === '/imbot') rpcMounted = true;
+          return () => {};
+        },
+      },
+      fetch: {
+        register() {
+          return () => {};
+        },
+      },
+    };
+
+    // Capture the exact context passed into ctx.inject(['connection', 'webServer'], ...)
+    const rootBase = makeScopedCtx(new Set());
+    const origInject = rootBase.inject!;
+    rootBase.inject = (deps: string[], cb: (c: DshContext) => void) =>
+      origInject(deps, (scoped) => {
+        activeOwner = scoped;
+        cb(scoped);
+      });
+
+    apply(rootBase, { dataDir: dir, autoStart: false });
+    assert.equal(rpcMounted, true, 'Connection RPC /imbot must mount cleanly under webServer');
+    assert.equal(httpPrefixMounted, '/api/imbot', 'Direct HTTP routes must mount on webServer');
+    assert.equal(warnings.length, 0, `Unexpected mount warnings: ${warnings.join('; ')}`);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

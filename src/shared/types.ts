@@ -490,6 +490,7 @@ export interface DshContext {
   agentPresets?: DshAgentPresets;
   agentDefaultModel?: DshDefaultModelService;
   httpServer?: DshHttpServer;
+  webServer?: DshHttpServer;
   attachments?: DshAttachmentStore;
   approval?: unknown;
   llm?: {

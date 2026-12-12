@@ -422,6 +422,7 @@ export interface DshWorkspace {
     id: string;
     path: string;
     title?: string;
+    attachSession?(sessionId: string): Promise<void>;
 }
 export interface DshWorkspaceRegistry {
     list(): DshWorkspace[];

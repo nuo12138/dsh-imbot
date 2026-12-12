@@ -951,20 +951,22 @@ export class DshImBridge implements CommandHost {
       await mkdir(cwd, { recursive: true });
     }
     const wsSvc = this.getWorkspace();
+    let workspaceEntity: import('../shared/types.js').DshWorkspace | undefined;
     if (wsSvc) {
       try {
-        await wsSvc.create(cwd);
+        workspaceEntity = await wsSvc.create(cwd);
       } catch {
         // workspace creation failure is non-fatal
       }
     }
+    const effectiveCwd = workspaceEntity?.path || cwd;
 
     const sessionId = `imbot-${msg.platform}-${randomUUID().slice(0, 12)}`;
     const composed = await this.composePresetSetup(presetId);
     const handle = await agents.create({
       sessionId,
       meta: {
-        cwd,
+        cwd: effectiveCwd,
         ...(composed.agentPreset ? { agentPreset: composed.agentPreset } : {}),
       },
       agentOptions,
@@ -972,12 +974,24 @@ export class DshImBridge implements CommandHost {
     });
     this.ownedHandles.set(sessionId, handle);
 
+    // Explicitly attach the published session to its Workspace entity so DSH sidebar groups it under the workspace instead of "未分组"
+    if (workspaceEntity && typeof workspaceEntity.attachSession === 'function') {
+      try {
+        await workspaceEntity.attachSession(sessionId);
+      } catch (err) {
+        this.ctx.logger.warn(
+          `[dsh-imbot] Failed to attach session ${sessionId} to workspace ${workspaceEntity.id}:`,
+          err,
+        );
+      }
+    }
+
     binding = await this.store.upsertBinding({
       platform: msg.platform,
       chatId: msg.chatId,
       chatType: msg.chatType,
       sessionId,
-      workspacePath: cwd,
+      workspacePath: effectiveCwd,
       presetId: composed.agentPreset ?? presetId,
       provider: binding?.provider,
       model: binding?.model,

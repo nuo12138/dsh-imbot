@@ -21,6 +21,7 @@ function createMockDshContext(workspacePath: string) {
   const listeners = new Map<string, Array<(...args: any[]) => any>>();
   const agentsMap = new Map<string, DshAgent>();
   const sentPrompts: Array<{ sessionId: string; message: DshUserMessage }> = [];
+  const attachedSessions: string[] = [];
 
   const emit = (event: string, ...args: any[]) => {
     for (const fn of listeners.get(event) ?? []) {
@@ -46,10 +47,17 @@ function createMockDshContext(workspacePath: string) {
       error() {},
       debug() {},
     },
-    workspace: {
+    workspaceRegistry: {
       list: () => [{ id: 'ws-1', path: workspacePath, title: 'Demo Workspace' }],
       get: (id) => (id === 'ws-1' ? { id: 'ws-1', path: workspacePath, title: 'Demo Workspace' } : undefined),
-      create: async (p) => ({ id: 'ws-1', path: p }),
+      create: async (p) => ({
+        id: 'ws-1',
+        path: p,
+        async attachSession(sid: string) {
+          assert.ok(agentsMap.has(sid), 'attachSession must run after agents.create publishes the live session');
+          attachedSessions.push(sid);
+        },
+      }),
     },
     agentDefaultModel: {
       currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }),
@@ -119,7 +127,7 @@ function createMockDshContext(workspacePath: string) {
     emit('session/event', ag.session, ev);
   };
 
-    return { ctx, sentPrompts, emitSessionEvent, runApprovalWaterfall, emit };
+  return { ctx, sentPrompts, attachedSessions, emitSessionEvent, runApprovalWaterfall, emit };
 }
 
 test('DshImBridge: slash commands, streaming delivery, access policy, and remote tool approvals', async () => {
@@ -149,7 +157,7 @@ test('DshImBridge: slash commands, streaming delivery, access policy, and remote
       },
     };
 
-    const { ctx, sentPrompts, emitSessionEvent, runApprovalWaterfall } = createMockDshContext(dir);
+    const { ctx, sentPrompts, attachedSessions, emitSessionEvent, runApprovalWaterfall } = createMockDshContext(dir);
     const bridge = new DshImBridge(ctx, store, port);
     bridge.install();
 
@@ -190,6 +198,7 @@ test('DshImBridge: slash commands, streaming delivery, access policy, and remote
     });
     assert.equal(sentPrompts.length, 1);
     const sessionId = sentPrompts[0].sessionId;
+    assert.deepEqual(attachedSessions, [sessionId]);
 
     emitSessionEvent(sessionId, {
       type: 'step/start',

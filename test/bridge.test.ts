@@ -451,3 +451,146 @@ test('Cordis v4 strict proxy safety: /api/imbot.rpc never reads ctx.<service> di
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('Proactive delivery: scheduled / Web UI turns on bound sessions auto-create delivery and push to Telegram', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-imbot-proactive-'));
+  try {
+    const store = new ImBotStore(join(dir, 'store'));
+    await store.load();
+    await store.updateChannelConfig('telegram', {
+      enabled: true,
+      botToken: 'dummy',
+      streaming: false,
+    });
+
+    // Pre-existing persisted binding (simulates a Telegram session after DSH restart with NO inbound message)
+    const boundSessionId = 'imbot-telegram-cron01';
+    await store.upsertBinding({
+      platform: 'telegram',
+      chatId: '998877',
+      chatType: 'dm',
+      sessionId: boundSessionId,
+      workspacePath: dir,
+    });
+
+    const sent: Array<{ platform: PlatformId; chatId: string; text: string; replyToMessageId?: string }> = [];
+    const port: OutboundAdapterPort = {
+      async sendMessage(platform, message) {
+        sent.push({
+          platform,
+          chatId: message.chatId,
+          text: message.text,
+          replyToMessageId: message.replyToMessageId,
+        });
+        return { messageId: `pm-${sent.length}` };
+      },
+    };
+
+    const { ctx, emit } = createMockDshContext(dir);
+    const bridge = new DshImBridge(ctx, store, port);
+    bridge.install();
+
+    // 1. Unbound Web UI session must NEVER push to Telegram
+    const unboundSession = { id: 'web-only-session-1' };
+    emit('session/event', unboundSession, { type: 'step/start', seq: 1, data: { turn: 1, step: 1 } });
+    emit('session/event', unboundSession, {
+      type: 'assistant/message',
+      seq: 2,
+      data: { message: { role: 'assistant', content: [{ type: 'text', text: '不应该推送' }] } },
+    });
+    emit('session/event', unboundSession, { type: 'turn/end', seq: 3, data: { reason: { kind: 'completed' } } });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(sent.length, 0);
+
+    // 2. Scheduled task runs in the bound Telegram session (via streaming + assistant/message + turn/end)
+    const boundSession = { id: boundSessionId };
+    emit('session/event', boundSession, { type: 'step/start', seq: 10, data: { turn: 2, step: 1 } });
+    emit('agent/assistant-stream', {
+      frame: {
+        type: 'chunk',
+        attemptId: `${boundSessionId}:2`,
+        revision: 1,
+        chunk: { type: 'text-delta', text: '**定时任务报告**：' },
+      },
+    });
+    // Duplicate stream frame with same attemptId & revision must be ignored
+    emit('agent/assistant-stream', {
+      frame: {
+        type: 'chunk',
+        attemptId: `${boundSessionId}:2`,
+        revision: 1,
+        chunk: { type: 'text-delta', text: '**定时任务报告**：' },
+      },
+    });
+    emit('agent/assistant-stream', {
+      frame: {
+        type: 'chunk',
+        attemptId: `${boundSessionId}:2`,
+        revision: 2,
+        chunk: { type: 'text-delta', text: 'R4S 运行正常，CPU 35°C。' },
+      },
+    });
+    emit('session/event', boundSession, {
+      type: 'assistant/message',
+      seq: 11,
+      data: {
+        turn: 2,
+        step: 1,
+        message: { role: 'assistant', content: [{ type: 'text', text: '**定时任务报告**：R4S 运行正常，CPU 35°C。' }] },
+      },
+    });
+    emit('session/event', boundSession, {
+      type: 'turn/end',
+      seq: 12,
+      data: { turn: 2, reason: { kind: 'completed' } },
+    });
+    // Delayed duplicate events with old seq after turn/end must NEVER trigger a second delivery
+    emit('session/event', boundSession, {
+      type: 'assistant/message',
+      seq: 11,
+      data: {
+        turn: 2,
+        step: 1,
+        message: { role: 'assistant', content: [{ type: 'text', text: 'duplicate' }] },
+      },
+    });
+    emit('session/event', boundSession, {
+      type: 'turn/end',
+      seq: 12,
+      data: { turn: 2, reason: { kind: 'completed' } },
+    });
+
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].platform, 'telegram');
+    assert.equal(sent[0].chatId, '998877');
+    assert.equal(sent[0].replyToMessageId, undefined);
+    assert.equal(sent[0].text, '**定时任务报告**：R4S 运行正常，CPU 35°C。');
+
+    // 3. Silent / empty proactive turn must NOT spam "✅ 已完成。"
+    emit('session/event', boundSession, { type: 'step/start', seq: 20, data: { turn: 3, step: 1 } });
+    emit('session/event', boundSession, { type: 'turn/end', seq: 21, data: { turn: 3, reason: { kind: 'completed' } } });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(sent.length, 1);
+
+    // 4. Subsequent non-streaming scheduled turn (assistant/message only, no stream deltas) also delivers cleanly
+    emit('session/event', boundSession, { type: 'step/start', seq: 30, data: { turn: 4, step: 1 } });
+    emit('session/event', boundSession, {
+      type: 'assistant/message',
+      seq: 31,
+      data: {
+        turn: 4,
+        step: 1,
+        message: { role: 'assistant', content: [{ type: 'text', text: '第二轮定时推送' }] },
+      },
+    });
+    emit('session/event', boundSession, { type: 'turn/end', seq: 32, data: { turn: 4, reason: { kind: 'completed' } } });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1].text, '第二轮定时推送');
+
+    await bridge.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -40,6 +40,7 @@ interface ActiveTurnDelivery {
   chatId: string;
   replyToMessageId?: string;
   meta?: Record<string, unknown>;
+  proactive: boolean;
   streaming: boolean;
   streamIntervalMs: number;
   showReasoning: boolean;
@@ -64,6 +65,9 @@ export class DshImBridge implements CommandHost {
   private readonly ownedHandles = new Map<string, DshAgentHandle>();
   private readonly agentListenerDisposers = new Map<string, Array<() => void>>();
   private readonly activeDeliveries = new Map<string, ActiveTurnDelivery>();
+  private readonly lastMetaByChat = new Map<string, Record<string, unknown>>();
+  private readonly lastHandledSeqBySession = new Map<string, number>();
+  private readonly lastStreamRevision = new Map<string, number>();
   private readonly seenMessageIds = new Map<string, number>();
   private readonly disposers: Array<() => void> = [];
   private readonly logs: ImBotLogEntry[] = [];
@@ -115,6 +119,39 @@ export class DshImBridge implements CommandHost {
         if (sid) this.onAgentError(sid, payload?.error);
       }),
     );
+    this.disposers.push(
+      this.ctx.on('agent/created', (payload: { agent?: DshAgent }) => {
+        const agent = payload?.agent;
+        if (agent && this.store.findBindingBySessionId(agent.id)) {
+          this.attachAgentListeners(agent);
+        }
+      }),
+    );
+    this.disposers.push(
+      this.ctx.on('agent/disposed', (payload: { agent?: DshAgent }) => {
+        const sid = payload?.agent?.id;
+        if (sid) this.detachAgentListeners(sid);
+      }),
+    );
+
+    const attachExistingBoundAgents = () => {
+      const agents = this.getAgents();
+      if (!agents || typeof agents.list !== 'function') return;
+      for (const agent of agents.list()) {
+        if (this.store.findBindingBySessionId(agent.id)) {
+          this.attachAgentListeners(agent);
+        }
+      }
+    };
+    attachExistingBoundAgents();
+    if (typeof this.ctx.inject === 'function') {
+      const injectDisposer = this.ctx.inject(['agents'], () => {
+        attachExistingBoundAgents();
+      });
+      if (typeof injectDisposer === 'function') {
+        this.disposers.push(injectDisposer);
+      }
+    }
   }
 
   private attachAgentListeners(agent: DshAgent): void {
@@ -174,6 +211,8 @@ export class DshImBridge implements CommandHost {
       if (delivery.flushTimer) clearTimeout(delivery.flushTimer);
     }
     this.activeDeliveries.clear();
+    this.lastHandledSeqBySession.clear();
+    this.lastStreamRevision.clear();
 
     const handles = [...this.ownedHandles.values()];
     this.ownedHandles.clear();
@@ -218,6 +257,9 @@ export class DshImBridge implements CommandHost {
     );
 
     this.approvals.rememberChatMeta(msg.platform, msg.chatId, msg.meta);
+    if (msg.meta) {
+      this.lastMetaByChat.set(`${msg.platform}:${msg.chatId}`, msg.meta);
+    }
 
     // 1. Check built-in slash commands first
     const cmdResult = await tryHandleSlashCommand(msg, this.ctx, this.store, this.approvals, this);
@@ -310,6 +352,7 @@ export class DshImBridge implements CommandHost {
       chatId: msg.chatId,
       replyToMessageId: msg.messageId,
       meta: msg.meta,
+      proactive: false,
       streaming: cfg.streaming,
       streamIntervalMs: Math.max(400, cfg.streamIntervalMs || 1200),
       showReasoning: cfg.showReasoning,
@@ -325,6 +368,53 @@ export class DshImBridge implements CommandHost {
     };
   }
 
+  private createProactiveDelivery(binding: ChatBinding, cfg: BaseChannelConfig): ActiveTurnDelivery {
+    return {
+      platform: binding.platform,
+      chatId: binding.chatId,
+      meta: this.lastMetaByChat.get(binding.key),
+      proactive: true,
+      streaming: cfg.streaming,
+      streamIntervalMs: Math.max(400, cfg.streamIntervalMs || 1200),
+      showReasoning: cfg.showReasoning,
+      showToolCalls: cfg.showToolCalls,
+      textBuffer: '',
+      stepReceivedDelta: false,
+      reasoningBuffer: '',
+      toolNotes: [],
+      seenSeqs: new Set<number>(),
+      lastFlushAt: 0,
+      flushChain: Promise.resolve(),
+      finished: false,
+    };
+  }
+
+  /**
+   * Return the active delivery for a session, or lazily create a proactive delivery
+   * when a bound IM session produces output without an inbound IM message (e.g. cron / scheduled tasks / Web UI).
+   */
+  private ensureDeliveryForSession(sessionId: string): ActiveTurnDelivery | undefined {
+    const existing = this.activeDeliveries.get(sessionId);
+    if (existing) {
+      return existing.finished ? undefined : existing;
+    }
+
+    const binding = this.store.findBindingBySessionId(sessionId);
+    if (!binding) return undefined;
+
+    const channelCfg = this.store.getChannelConfig(binding.platform) as BaseChannelConfig;
+    if (!channelCfg?.enabled) return undefined;
+
+    const delivery = this.createProactiveDelivery(binding, channelCfg);
+    this.activeDeliveries.set(sessionId, delivery);
+    this.recordLog(
+      'info',
+      binding.platform,
+      `检测到会话主动输出 session=${sessionId}，自动建立投递 chat=${binding.chatId}`,
+    );
+    return delivery;
+  }
+
   /** Handle DSH 0.2.2+ live streaming deltas emitted on `agent/assistant-stream`. */
   private onAssistantStreamFrame(scopedSessionId: string | undefined, frame: any): void {
     if (!frame || frame.type !== 'chunk' || !frame.chunk) return;
@@ -335,22 +425,33 @@ export class DshImBridge implements CommandHost {
     }
     if (!sessionId) return;
 
-    const delivery = this.activeDeliveries.get(sessionId);
-    if (!delivery || delivery.finished) return;
-
-    // Deduplicate when both root ctx and agent.ctx listeners fire for the same frame
-    const frameKey = typeof frame.revision === 'number' ? -1_000_000 - frame.revision : undefined;
-    if (frameKey !== undefined) {
-      if (delivery.seenSeqs.has(frameKey)) return;
-      delivery.seenSeqs.add(frameKey);
+    const chunk = frame.chunk;
+    if (
+      (chunk.type !== 'text-delta' && chunk.type !== 'reasoning-delta') ||
+      typeof chunk.text !== 'string'
+    ) {
+      return;
     }
 
-    const chunk = frame.chunk;
-    if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
+    // Deduplicate across root ctx + agent.ctx BEFORE lazily creating any proactive delivery
+    if (typeof frame.attemptId === 'string' && typeof frame.revision === 'number') {
+      const prevRev = this.lastStreamRevision.get(frame.attemptId);
+      if (prevRev !== undefined && frame.revision <= prevRev) return;
+      this.lastStreamRevision.set(frame.attemptId, frame.revision);
+      if (this.lastStreamRevision.size > 500) {
+        const oldestKey = this.lastStreamRevision.keys().next().value;
+        if (oldestKey !== undefined) this.lastStreamRevision.delete(oldestKey);
+      }
+    }
+
+    const delivery = this.ensureDeliveryForSession(sessionId);
+    if (!delivery || delivery.finished) return;
+
+    if (chunk.type === 'text-delta') {
       delivery.stepReceivedDelta = true;
       delivery.textBuffer += chunk.text;
       this.scheduleStreamFlush(delivery);
-    } else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
+    } else if (chunk.type === 'reasoning-delta') {
       delivery.reasoningBuffer += chunk.text;
       if (delivery.showReasoning) {
         this.scheduleStreamFlush(delivery);
@@ -377,14 +478,30 @@ export class DshImBridge implements CommandHost {
   }
 
   private onSessionEvent(session: DshSession, event: DshSessionEvent): void {
-    const delivery = this.activeDeliveries.get(session.id);
-    if (!delivery || delivery.finished) return;
-
-    // Deduplicate when both root ctx and agent.ctx observe the same durable event seq
-    if (typeof event.seq === 'number') {
-      if (delivery.seenSeqs.has(event.seq)) return;
-      delivery.seenSeqs.add(event.seq);
+    const hasActive = this.activeDeliveries.has(session.id);
+    if (!hasActive && !this.store.findBindingBySessionId(session.id)) {
+      return;
     }
+
+    // Deduplicate durable session events across root ctx + agent.ctx BEFORE creating proactive deliveries
+    if (typeof event.seq === 'number') {
+      const prevSeq = this.lastHandledSeqBySession.get(session.id);
+      if (prevSeq !== undefined && event.seq <= prevSeq) return;
+      this.lastHandledSeqBySession.set(session.id, event.seq);
+    }
+
+    // Never auto-create a brand new delivery on turn/end; only active turns finalize
+    const delivery =
+      event.type === 'turn/end'
+        ? this.activeDeliveries.get(session.id)
+        : event.type === 'step/start' ||
+            event.type === 'assistant/chunk' ||
+            event.type === 'tool/call' ||
+            event.type === 'assistant/message'
+          ? this.ensureDeliveryForSession(session.id)
+          : this.activeDeliveries.get(session.id);
+
+    if (!delivery || delivery.finished) return;
 
     // `@deepseek-ai/dsh-session` stores event payloads inside `event.data`; fall back to `event` for flat test fixtures.
     const data = event.data ?? event;
@@ -475,6 +592,10 @@ export class DshImBridge implements CommandHost {
         }
 
         const finalText = this.renderDeliveryContent(delivery, true) + suffix;
+        if (delivery.proactive && !finalText.trim() && !delivery.handle && reason?.kind === 'completed') {
+          this.recordLog('info', delivery.platform, `主动回合无输出内容，跳过推送 session=${session.id}`);
+          break;
+        }
         const output = finalText.trim() || (reason?.kind === 'completed' ? '✅ 已完成。' : suffix.trim() || '✅ 已结束。');
 
         this.recordLog(
@@ -873,6 +994,7 @@ export class DshImBridge implements CommandHost {
       this.ownedHandles.delete(existing.sessionId);
       this.detachAgentListeners(existing.sessionId);
       this.activeDeliveries.delete(existing.sessionId);
+      this.lastHandledSeqBySession.delete(existing.sessionId);
       if (handle) {
         await handle.dispose().catch(() => {});
       }

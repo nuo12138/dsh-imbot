@@ -18,6 +18,9 @@ export declare class DshImBridge implements CommandHost {
     private readonly ownedHandles;
     private readonly agentListenerDisposers;
     private readonly activeDeliveries;
+    private readonly lastMetaByChat;
+    private readonly lastHandledSeqBySession;
+    private readonly lastStreamRevision;
     private readonly seenMessageIds;
     private readonly disposers;
     private readonly logs;
@@ -34,6 +37,12 @@ export declare class DshImBridge implements CommandHost {
     handleApprovalCallback(event: ApprovalCallbackEvent): Promise<string>;
     private deliverApprovalPrompt;
     private createDelivery;
+    private createProactiveDelivery;
+    /**
+     * Return the active delivery for a session, or lazily create a proactive delivery
+     * when a bound IM session produces output without an inbound IM message (e.g. cron / scheduled tasks / Web UI).
+     */
+    private ensureDeliveryForSession;
     /** Handle DSH 0.2.2+ live streaming deltas emitted on `agent/assistant-stream`. */
     private onAssistantStreamFrame;
     private onAgentError;

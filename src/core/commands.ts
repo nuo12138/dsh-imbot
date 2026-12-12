@@ -1,7 +1,7 @@
 import type { DshContext, InboundMessage } from '../shared/types.js';
 import type { ApprovalBridge } from './approval.js';
 import type { ImBotStore } from './store.js';
-import { getOptionalService } from './utils.js';
+import { getOptionalService, getWorkspaceService } from './utils.js';
 
 export interface CommandHost {
   resetChatSession(msg: InboundMessage): Promise<string>;
@@ -69,7 +69,7 @@ export async function tryHandleSlashCommand(
     case '/workspace':
     case '/ws': {
       if (!arg) {
-        const wsSvc = getOptionalService<NonNullable<DshContext['workspace']>>(ctx, 'workspace');
+        const wsSvc = getWorkspaceService(ctx);
         const list = wsSvc?.list() ?? [];
         const binding = store.getBinding(msg.platform, msg.chatId);
         const lines = ['📁 **工作区列表**'];

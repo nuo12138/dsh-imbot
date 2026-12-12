@@ -3,7 +3,7 @@ import { PLATFORM_DESCRIPTORS } from '../shared/defaults.js';
 import { PLATFORMS, type DshContext, type ImBotConfig, type PlatformId } from '../shared/types.js';
 import type { ApprovalBridge } from './approval.js';
 import type { ImBotStore } from './store.js';
-import { getOptionalService, readHttpBody, safeStringEqual } from './utils.js';
+import { getOptionalService, getWorkspaceService, readHttpBody, safeStringEqual } from './utils.js';
 
 export interface ApiChannelController {
   getStatuses(): Record<PlatformId, import('../shared/types.js').ChannelStatusSnapshot>;
@@ -78,6 +78,8 @@ export function registerImBotHttpRoutes(params: {
     httpServer.register({
       kind: 'prefix',
       path: prefix,
+      // On DSH 0.3.0+, WebServer defaults to `required` auth; allow external IM platforms to hit signed webhooks
+      auth: (req) => (req.url.pathname.startsWith(`${prefix}/webhook/`) ? 'anonymous' : 'required'),
       handler: async (req, res) => {
         if (ensureReady) {
           await ensureReady();
@@ -115,7 +117,7 @@ export function registerImBotHttpRoutes(params: {
           // GET /api/imbot/state
           if (method === 'GET' && subPath === '/state') {
             const agentPresetsSvc = getOptionalService<NonNullable<DshContext['agentPresets']>>(ctx, 'agentPresets');
-            const workspaceSvc = getOptionalService<NonNullable<DshContext['workspace']>>(ctx, 'workspace');
+            const workspaceSvc = getWorkspaceService(ctx);
             const defaultModelSvc = getOptionalService<NonNullable<DshContext['agentDefaultModel']>>(ctx, 'agentDefaultModel');
             const presets = (await agentPresetsSvc?.list().catch(() => [])) ?? [];
             const workspaces = workspaceSvc?.list() ?? [];
@@ -295,6 +297,7 @@ export function registerImBotHttpRoutes(params: {
     disposers.push(
       httpServer.registerUpgrade({
         path: onebotPath,
+        auth: 'anonymous',
         handler: async (req, socket, head) => {
           await controller.handleUpgrade!(onebotPath, req, socket, head);
         },

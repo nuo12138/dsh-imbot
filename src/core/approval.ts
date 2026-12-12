@@ -165,7 +165,8 @@ export class ApprovalBridge {
     }
 
     const summary = target.summary;
-    target.resolve(decision);
+    const outcome: DshApprovalOutcome = decision === 'approved' ? 'allowed-once' : 'rejected';
+    target.resolve(outcome);
     return {
       ok: true,
       entry: summary,

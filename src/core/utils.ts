@@ -410,6 +410,20 @@ export function getOptionalService<T>(ctx: { get?: <U = unknown>(name: string) =
   }
 }
 
+/**
+ * Resolve the DSH workspace registry across versions:
+ * - DSH 0.2.2-rc.5+ / 0.3.0+: `ctx.workspaceRegistry`
+ * - Legacy / mocks: `ctx.workspace`
+ */
+export function getWorkspaceService(
+  ctx: { get?: <U = unknown>(name: string) => U | undefined },
+): import('../shared/types.js').DshWorkspaceRegistry | undefined {
+  return (
+    getOptionalService<import('../shared/types.js').DshWorkspaceRegistry>(ctx, 'workspaceRegistry') ??
+    getOptionalService<import('../shared/types.js').DshWorkspaceRegistry>(ctx, 'workspace')
+  );
+}
+
 function escapeTgHtml(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }

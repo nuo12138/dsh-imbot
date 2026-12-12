@@ -73,6 +73,14 @@ export declare function getOptionalService<T>(ctx: {
     get?: <U = unknown>(name: string) => U | undefined;
 }, name: string): T | undefined;
 /**
+ * Resolve the DSH workspace registry across versions:
+ * - DSH 0.2.2-rc.5+ / 0.3.0+: `ctx.workspaceRegistry`
+ * - Legacy / mocks: `ctx.workspace`
+ */
+export declare function getWorkspaceService(ctx: {
+    get?: <U = unknown>(name: string) => U | undefined;
+}): import('../shared/types.js').DshWorkspaceRegistry | undefined;
+/**
  * Convert standard LLM / GitHub-Flavored Markdown into Telegram Bot API `parse_mode: "HTML"`.
  *
  * Why HTML instead of Telegram MarkdownV2:

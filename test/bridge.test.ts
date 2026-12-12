@@ -255,7 +255,7 @@ test('DshImBridge: slash commands, streaming delivery, access policy, and remote
     });
 
     const outcome = await approvalPromise;
-    assert.equal(outcome, 'approved');
+    assert.equal(outcome, 'allowed-once');
 
     // 5. /status and /new commands
     await bridge.handleInboundMessage({
@@ -600,14 +600,22 @@ test('Cordis v4 webServer compatibility: injects webServer alongside connection 
   const dir = await mkdtemp(join(tmpdir(), 'dsh-imbot-webserver-'));
   try {
     let rpcMounted = false;
+    let rpcHandler: ((endpoint: string, payload: unknown, signal: AbortSignal) => Promise<any>) | null = null;
     let httpPrefixMounted = '';
+    let registeredAuthRule: any = null;
     const warnings: string[] = [];
 
     const fakeWebServer = {
-      register(route: { path: string }) {
+      register(route: { path: string; auth?: unknown }) {
         httpPrefixMounted = route.path;
+        registeredAuthRule = route.auth;
         return () => {};
       },
+    };
+    const fakeWorkspaceRegistry = {
+      list: () => [{ id: 'ws-r4s', path: '/root/work', title: '工作' }],
+      get: () => undefined,
+      create: async (p: string) => ({ id: 'ws-r4s', path: p }),
     };
 
     const makeScopedCtx = (injected: Set<string>): DshContext => {
@@ -630,6 +638,7 @@ test('Cordis v4 webServer compatibility: injects webServer alongside connection 
         get(name: string) {
           if (name === 'connection') return fakeConn;
           if (name === 'webServer') return fakeWebServer;
+          if (name === 'workspaceRegistry') return fakeWorkspaceRegistry;
           return undefined;
         },
         inject(deps: string[], cb: (c: DshContext) => void) {
@@ -658,11 +667,14 @@ test('Cordis v4 webServer compatibility: injects webServer alongside connection 
     let activeOwner: DshContext | null = null;
     const fakeConn = {
       rpc: {
-        handle(channel: string) {
+        handle(channel: string, handler: (endpoint: string, payload: unknown, signal: AbortSignal) => Promise<any>) {
           // Newer DSH accesses owner.webServer synchronously during rpc.handle
           const ws = (activeOwner as any)?.webServer;
           assert.ok(ws, 'owner.webServer must be accessible without throwing');
-          if (channel === '/imbot') rpcMounted = true;
+          if (channel === '/imbot') {
+            rpcMounted = true;
+            rpcHandler = handler;
+          }
           return () => {};
         },
       },
@@ -686,6 +698,17 @@ test('Cordis v4 webServer compatibility: injects webServer alongside connection 
     assert.equal(rpcMounted, true, 'Connection RPC /imbot must mount cleanly under webServer');
     assert.equal(httpPrefixMounted, '/api/imbot', 'Direct HTTP routes must mount on webServer');
     assert.equal(warnings.length, 0, `Unexpected mount warnings: ${warnings.join('; ')}`);
+
+    // Verify DSH 0.3.0+ auth rule allows public signed webhooks while protecting management routes
+    assert.equal(typeof registeredAuthRule, 'function');
+    assert.equal(registeredAuthRule({ url: new URL('http://127.0.0.1/api/imbot/webhook/telegram') }), 'anonymous');
+    assert.equal(registeredAuthRule({ url: new URL('http://127.0.0.1/api/imbot/state') }), 'required');
+
+    // Verify workspaceRegistry (DSH 0.2.2-rc.5+ / 0.3.0+) is surfaced by RPC state
+    const stateRes = await rpcHandler!('state', {}, new AbortController().signal);
+    assert.equal(stateRes.ok, true);
+    assert.equal(stateRes.value.workspaces.length, 1);
+    assert.equal(stateRes.value.workspaces[0].path, '/root/work');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

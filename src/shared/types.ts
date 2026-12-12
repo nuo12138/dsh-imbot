@@ -458,7 +458,12 @@ export interface DshApprovalRequest {
   readonly signal?: AbortSignal;
 }
 
-export type DshApprovalOutcome = 'approved' | 'rejected' | 'cancelled' | 'unavailable';
+export type DshApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable';
+
+export type DshWebAuthPolicy = 'anonymous' | 'required' | 'deny';
+export type DshWebAuthRule =
+  | DshWebAuthPolicy
+  | ((request: { url: URL; method?: string }) => DshWebAuthPolicy);
 
 export interface DshHttpServer {
   readonly host?: string;
@@ -467,10 +472,12 @@ export interface DshHttpServer {
     kind: 'exact' | 'prefix';
     path: string;
     handler: (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => void | Promise<void>;
+    auth?: DshWebAuthRule;
   }): () => void;
   registerUpgrade?(route: {
     path: string;
     handler: (req: import('node:http').IncomingMessage, socket: import('node:stream').Duplex, head: Buffer) => void | Promise<void>;
+    auth?: DshWebAuthRule;
   }): () => void;
 }
 
@@ -487,6 +494,7 @@ export interface DshContext {
   agents?: DshAgentRegistry;
   sessions?: { get?(id: string): DshSession | undefined };
   workspace?: DshWorkspaceRegistry;
+  workspaceRegistry?: DshWorkspaceRegistry;
   agentPresets?: DshAgentPresets;
   agentDefaultModel?: DshDefaultModelService;
   httpServer?: DshHttpServer;

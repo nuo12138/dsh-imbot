@@ -27,7 +27,7 @@ import { ApprovalBridge } from './approval.js';
 import { tryHandleSlashCommand, type CommandHost } from './commands.js';
 import { detectMimeType, extractOutboundMediaDirectives } from './media.js';
 import type { ImBotStore } from './store.js';
-import { getOptionalService, splitMessageChunks } from './utils.js';
+import { getOptionalService, getWorkspaceService, splitMessageChunks } from './utils.js';
 
 export interface OutboundAdapterPort {
   sendMessage(platform: PlatformId, message: OutboundMessage): Promise<SentMessageHandle>;
@@ -853,7 +853,7 @@ export class DshImBridge implements CommandHost {
   }
 
   private getWorkspace() {
-    return getOptionalService<NonNullable<DshContext['workspace']>>(this.ctx, 'workspace');
+    return getWorkspaceService(this.ctx);
   }
 
   private getAgentPresets() {

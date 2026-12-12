@@ -9,7 +9,7 @@ import {
 import type { ApiChannelController } from './api.js';
 import type { ApprovalBridge } from './approval.js';
 import type { ImBotStore } from './store.js';
-import { getOptionalService } from './utils.js';
+import { getOptionalService, getWorkspaceService } from './utils.js';
 
 export type ImBotRpcResult =
   | { ok: true; value: unknown }
@@ -51,7 +51,7 @@ export async function dispatchImBotRpc(params: {
     switch (endpoint) {
       case 'state': {
         const agentPresetsSvc = getOptionalService<NonNullable<DshContext['agentPresets']>>(ctx, 'agentPresets');
-        const workspaceSvc = getOptionalService<NonNullable<DshContext['workspace']>>(ctx, 'workspace');
+        const workspaceSvc = getWorkspaceService(ctx);
         const defaultModelSvc = getOptionalService<NonNullable<DshContext['agentDefaultModel']>>(ctx, 'agentDefaultModel');
         const presets = (await agentPresetsSvc?.list().catch(() => [])) ?? [];
         const workspaces = workspaceSvc?.list() ?? [];

@@ -711,7 +711,10 @@ export class QQAdapter extends BaseChannelAdapter<QQChannelConfig> {
     // Official QQ Bot API v2
     const token = await this.getOfficialAccessToken(cfg);
     const base = this.officialApiBase(cfg);
-    const msgId = (message.meta?.msgId as string | undefined) || message.replyToMessageId;
+    const isProactive = Boolean(message.meta?.proactive);
+    const msgId = isProactive
+      ? message.replyToMessageId
+      : (message.meta?.msgId as string | undefined) || message.replyToMessageId;
 
     const isGroup = message.chatId.startsWith('group:');
     const isChannel = message.chatId.startsWith('channel:');

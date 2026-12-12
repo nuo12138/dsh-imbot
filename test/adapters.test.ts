@@ -148,6 +148,28 @@ test('WeChat iLink adapter: QR generation, getupdates long-polling, and context_
     assert.equal(receivedOutbound[0].msg.item_list[0].text_item.text, '收到！');
 
     await registry.stopAll();
+
+    // Simulate DSH restart: fresh store + fresh registry loading persisted state.json
+    const restartedStore = new ImBotStore(dir);
+    await restartedStore.load();
+    assert.equal(restartedStore.getCursor('wechat:context_token:o9cq_user@im.wechat'), 'CTX_TOKEN_XYZ');
+    const restartedRegistry = new ChannelRegistry({
+      logger: silentLogger,
+      store: restartedStore,
+      callbacks: {
+        onMessage: async () => {},
+        onApprovalCallback: async () => 'ok',
+      },
+    });
+    // Proactive send with NO meta should still reuse persisted context_token
+    await restartedRegistry.sendMessage('wechat', {
+      chatId: 'o9cq_user@im.wechat',
+      text: '重启后定时推送',
+    });
+    assert.equal(receivedOutbound.length, 2);
+    assert.equal(receivedOutbound[1].msg.context_token, 'CTX_TOKEN_XYZ');
+    assert.equal(receivedOutbound[1].msg.item_list[0].text_item.text, '重启后定时推送');
+    await restartedRegistry.stopAll();
   } finally {
     mockServer.closeAllConnections?.();
     mockServer.close();

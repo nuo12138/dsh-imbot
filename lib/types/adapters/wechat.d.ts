@@ -17,6 +17,8 @@ export declare class WeChatAdapter extends BaseChannelAdapter<WeChatChannelConfi
     private ilinkHeaders;
     private ilinkBaseUrl;
     private ilinkCdnBaseUrl;
+    private contextTokenKey;
+    private resolveContextToken;
     protected onStart(config: WeChatChannelConfig, signal: AbortSignal): Promise<void>;
     protected onStop(): Promise<void>;
     startQrLogin(): Promise<QrLoginState>;

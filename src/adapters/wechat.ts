@@ -118,6 +118,22 @@ export class WeChatAdapter extends BaseChannelAdapter<WeChatChannelConfig> {
     return (cfg.ilinkCdnBaseUrl || 'https://novac2c.cdn.weixin.qq.com/c2c').replace(/\/+$/, '');
   }
 
+  private contextTokenKey(chatId: string): string {
+    return `wechat:context_token:${chatId}`;
+  }
+
+  private resolveContextToken(chatId: string, meta?: Record<string, unknown>): string {
+    const fromMeta = typeof meta?.contextToken === 'string' ? meta.contextToken : '';
+    if (fromMeta) return fromMeta;
+    const cached = this.contextTokens.get(chatId);
+    if (cached) return cached;
+    const persisted = this.store.getCursor(this.contextTokenKey(chatId)) || '';
+    if (persisted) {
+      this.contextTokens.set(chatId, persisted);
+    }
+    return persisted;
+  }
+
   protected async onStart(config: WeChatChannelConfig, signal: AbortSignal): Promise<void> {
     if (config.mode === 'webhook') {
       if (!config.webhookToken) {
@@ -469,6 +485,7 @@ export class WeChatAdapter extends BaseChannelAdapter<WeChatChannelConfig> {
     const chatType = raw.group_id ? 'group' : 'dm';
     if (raw.context_token) {
       this.contextTokens.set(chatId, raw.context_token);
+      await this.store.setCursor(this.contextTokenKey(chatId), raw.context_token);
     }
 
     const textParts: string[] = [];
@@ -549,7 +566,7 @@ export class WeChatAdapter extends BaseChannelAdapter<WeChatChannelConfig> {
   async sendTyping(chatId: string, meta?: Record<string, unknown>): Promise<void> {
     const cfg = this.getConfig();
     if (cfg.mode !== 'ilink' || !cfg.botToken) return;
-    const contextToken = (meta?.contextToken as string | undefined) || this.contextTokens.get(chatId);
+    const contextToken = this.resolveContextToken(chatId, meta);
     if (!contextToken) return;
     await fetch(`${this.ilinkBaseUrl(cfg)}/ilink/bot/sendtyping`, {
       method: 'POST',
@@ -623,8 +640,7 @@ export class WeChatAdapter extends BaseChannelAdapter<WeChatChannelConfig> {
     if (!cfg.botToken) {
       throw new Error('微信 iLink 尚未登录，请先扫码获取 botToken');
     }
-    const contextToken =
-      (message.meta?.contextToken as string | undefined) || this.contextTokens.get(message.chatId) || '';
+    const contextToken = this.resolveContextToken(message.chatId, message.meta);
 
     if (message.text.trim()) {
       await this.sendIlinkItem(cfg, message.chatId, contextToken, {

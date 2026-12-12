@@ -369,10 +369,11 @@ export class DshImBridge implements CommandHost {
   }
 
   private createProactiveDelivery(binding: ChatBinding, cfg: BaseChannelConfig): ActiveTurnDelivery {
+    const cachedMeta = this.lastMetaByChat.get(binding.key);
     return {
       platform: binding.platform,
       chatId: binding.chatId,
-      meta: this.lastMetaByChat.get(binding.key),
+      meta: cachedMeta ? { ...cachedMeta, proactive: true } : { proactive: true },
       proactive: true,
       streaming: cfg.streaming,
       streamIntervalMs: Math.max(400, cfg.streamIntervalMs || 1200),
